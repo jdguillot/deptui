@@ -472,6 +472,8 @@ pub struct AgentManaged {
     pub stalled: bool,
     /// First-encounter hold: awaiting adoption.
     pub held: bool,
+    /// The human ok'd the next update round (pending, not yet consumed).
+    pub approved: bool,
 }
 
 /// Panes whose rendered cells can be drag-selected and copied. The
@@ -3105,6 +3107,7 @@ resolve the paths so they can be seeded",
                                 entry.denied |= kind == Some(OfflineKind::Denied);
                                 entry.stalled |= kind == Some(OfflineKind::Stalled);
                                 entry.held |= h.held_rev.is_some();
+                                entry.approved |= h.approved;
                             }
                         }
                         self.agent.status = Some(status);

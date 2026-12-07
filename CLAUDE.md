@@ -44,7 +44,6 @@ All of these assume you're inside the dev shell (`nix develop`) so that
 | audit                 | `cargo audit` (clean as of the last dep bump) |
 | format                | `cargo fmt`                                   |
 | nix build             | `nix build`                                   |
-
 | test (all)            | `cargo test`                                  |
 | test (one crate)      | `cargo test -p deptui-agent`                   |
 | test (integration)    | `cargo test --test '*'`                        |

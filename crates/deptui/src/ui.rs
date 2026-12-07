@@ -579,9 +579,13 @@ fn draw_host_list(frame: &mut Frame, area: Rect, app: &App) {
             // the bracket carries the state, colour only reinforces —
             // `!` failed, `⊘` ssh denied (host up, agent locked out),
             // `⊗` ssh unresponsive (port open, no handshake), `≠` held,
-            // `~` offline-pending, bare = managed and fine.
+            // `~` offline-pending, `↑` approved for the next round
+            // (outranks the parks it unlocks, as in the agent view),
+            // bare = managed and fine.
             if let Some(m) = app.agent_managed.get(&node.name) {
-                let (label, color) = if m.failed {
+                let (label, color) = if m.approved {
+                    (" [agent↑]", theme::ACCENT)
+                } else if m.failed {
                     (" [agent!]", theme::ERROR)
                 } else if m.denied {
                     (" [agent⊘]", theme::ERROR)
@@ -2656,7 +2660,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, app: &mut App) {
         key_line("u", "  ask the agent to check for updates now (kick)"),
         key_line("p / P", "  pause/resume the selected host / the whole agent (future polls only)"),
         key_line("x", "  cancel the run in flight — kills the deploy, parks its hosts at that rev"),
-        key_line("y", "  approve a held host: the NEXT update round deploys it (moves it off its out-of-band generation; y again on an approved host revokes)"),
+        key_line("Enter", "  approve a held host (press twice to confirm): the NEXT update round deploys it (moves it off its out-of-band generation; Enter on an approved host revokes)"),
         key_line("[ / ]", "  switch between configured agents"),
         Line::raw(""),
 
@@ -3801,10 +3805,13 @@ fn draw_agent_watches(frame: &mut Frame, area: Rect, app: &App) {
                 // The standing approval outranks the parked states it
                 // unlocks — approving a cancelled host otherwise left
                 // `!` in place with no sign the approval registered.
+                // Not gated on `deployed_rev`: a drift-guard hold is on
+                // a host the agent *has* deployed, and the agent clears
+                // `approved` on the success that consumes it anyway.
                 let kind = h.pending_kind();
                 let denied = kind == Some(OfflineKind::Denied);
                 let stalled = kind == Some(OfflineKind::Stalled);
-                let (glyph, style) = if h.approved && h.deployed_rev.is_none() {
+                let (glyph, style) = if h.approved {
                     ("↑", Style::default().fg(theme::ACCENT))
                 } else if h.failed_rev.is_some() {
                     ("!", Style::default().fg(theme::ERROR))
@@ -3883,17 +3890,35 @@ fn draw_agent_watches(frame: &mut Frame, area: Rect, app: &App) {
                         );
                     }
                 }
+                // An approved hold is no longer a call to action: the
+                // segment turns into the approval itself (same accent
+                // and wording as the `↑` glyph and the agent's reply),
+                // instead of a WARNING "Enter approves" that made the
+                // keypress look like it did nothing.
                 if let Some(rev) = &h.held_rev {
-                    seg(
-                        format!(
-                            "HELD {} — target differs from repo; Enter approves",
-                            short_rev(rev)
-                        ),
-                        Style::default()
-                            .fg(theme::WARNING)
-                            .add_modifier(Modifier::BOLD),
-                        &mut state,
-                    );
+                    if h.approved {
+                        seg(
+                            format!(
+                                "approved {} — takes the next update round; Enter revokes",
+                                short_rev(rev)
+                            ),
+                            Style::default()
+                                .fg(theme::ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                            &mut state,
+                        );
+                    } else {
+                        seg(
+                            format!(
+                                "HELD {} — target differs from repo; Enter approves",
+                                short_rev(rev)
+                            ),
+                            Style::default()
+                                .fg(theme::WARNING)
+                                .add_modifier(Modifier::BOLD),
+                            &mut state,
+                        );
+                    }
                 }
                 if let (Some(rev), Some(t)) = (&h.offline_rev, h.offline_time) {
                     // One segment per probe: state, what is waiting,
@@ -3948,10 +3973,14 @@ fn draw_agent_watches(frame: &mut Frame, area: Rect, app: &App) {
                 }
                 // Text, not just the glyph: colour is never the only
                 // signal, and neither is a single symbol.
-                if h.approved && h.deployed_rev.is_none() {
+                // An approval with no hold to fold into (unadopted, or
+                // unlocking a failed/cancelled park) gets its own segment.
+                if h.approved && h.held_rev.is_none() {
                     seg(
-                        "approved — takes the next round".into(),
-                        Style::default().fg(theme::ACCENT),
+                        "approved — takes the next update round; Enter revokes".into(),
+                        Style::default()
+                            .fg(theme::ACCENT)
+                            .add_modifier(Modifier::BOLD),
                         &mut state,
                     );
                 }

@@ -654,6 +654,41 @@ fn agent_approved_cancelled_host_shows_the_approval() {
     );
 }
 
+/// Issue #3: approving a drift-guard hold — a host the agent *has*
+/// deployed before — must change the sidebar row, not just the log.
+/// The approval used to be gated on `deployed_rev.is_none()`, so the
+/// row kept its `≠` glyph and "HELD … Enter approves" text.
+#[test]
+fn agent_approved_hold_on_deployed_host_shows_the_approval() {
+    let mut app = app_with_agent();
+    app.agent.open = true;
+    let mut status = agent_status();
+    {
+        let alpha = &mut status.watches[0].hosts[0];
+        assert!(alpha.deployed_rev.is_some());
+        alpha.held_rev = Some("1234567890abcdef".into());
+        alpha.held_time = Some(3);
+    }
+    app.agent.status = Some(status.clone());
+    let out = render(&mut app, 160, 40);
+    assert!(out.contains("≠ alpha"), "held glyph missing: {out}");
+    assert!(out.contains("Enter approves"), "held hint missing: {out}");
+
+    status.watches[0].hosts[0].approved = true;
+    app.agent.status = Some(status);
+    let out = render(&mut app, 160, 40);
+    assert!(out.contains("↑ alpha"), "approved glyph missing: {out}");
+    assert!(
+        out.contains("approved 1234567890"),
+        "approved wording missing: {out}"
+    );
+    assert!(
+        !out.contains("Enter approves"),
+        "approved host still asks to be approved: {out}"
+    );
+    assert!(out.contains("Enter revokes"), "revoke hint missing: {out}");
+}
+
 #[test]
 fn agent_view_survives_empty_status_and_errors() {
     let mut app = app_with_agent();
@@ -686,6 +721,7 @@ fn managed_hosts_get_agent_badges_and_title_notice() {
             denied: false,
             stalled: false,
             held: false,
+            approved: false,
         },
     );
     app.agent_managed.insert(
@@ -696,6 +732,7 @@ fn managed_hosts_get_agent_badges_and_title_notice() {
             denied: false,
             stalled: false,
             held: false,
+            approved: false,
         },
     );
     let out = render(&mut app, 120, 40);
@@ -711,6 +748,13 @@ fn managed_hosts_get_agent_badges_and_title_notice() {
     let out = render(&mut app, 120, 40);
     assert!(out.contains("[agent⊗]"), "hung badge missing: {out}");
     app.agent_managed.get_mut("alpha").unwrap().stalled = false;
+    // An approval outranks the park it unlocks, as in the agent view.
+    app.agent_managed.get_mut("beta").unwrap().approved = true;
+    let out = render(&mut app, 120, 40);
+    assert!(out.contains("[agent↑]"), "approved badge missing: {out}");
+    assert!(!out.contains("[agent!]"), "approval hidden by park: {out}");
+    app.agent_managed.get_mut("beta").unwrap().approved = false;
+    let out = render(&mut app, 120, 40);
     assert!(
         out.contains("agent: 1 host deploy(s) failed"),
         "title notice missing: {out}"

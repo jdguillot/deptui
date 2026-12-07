@@ -10,6 +10,26 @@ release is tagged `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Approving a hold now shows in the agent view's watches pane**
+  (#3). The approval only rendered for a host the agent had never
+  deployed, so approving a drift-guard hold (a host changed outside
+  the watched repo after an earlier agent deploy) left the row's `≠`
+  glyph and "HELD … Enter approves" text untouched, and only the log
+  showed that the approval worked. An approved host now gets
+  the `↑` glyph, and its hold segment reads "approved <rev> — takes the
+  next update round; Enter revokes" in the accent colour, matching the
+  agent's own reply. The main host list shows the same state as
+  `[agent↑]`.
+- The help popup listed `y` as the agent view's approve key; it is
+  Enter (press twice to confirm).
+
+### Changed
+
+- CI now runs `cargo fmt --check` and `cargo clippy -D warnings`
+  alongside build and test, and caches cargo output.
+
 ## [0.19.2] — 2026-09-10
 
 ### Changed
