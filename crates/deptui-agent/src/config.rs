@@ -103,11 +103,8 @@ impl NotifyConfig {
     /// Should this event kind reach the webhook? Failures (and
     /// unreachable warnings) always do; start/success only when opted
     /// in via `events`.
-    pub fn wants_event(&self, kind: &str) -> bool {
-        match kind {
-            "failure" | "unreachable" | "held" => true,
-            other => self.events.iter().any(|e| e == other),
-        }
+    pub fn wants_event(&self, kind: crate::notify::EventKind) -> bool {
+        kind.is_alert() || self.events.iter().any(|e| e == kind.as_str())
     }
 }
 

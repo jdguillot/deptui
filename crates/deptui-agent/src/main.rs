@@ -455,8 +455,10 @@ fn print_history(runs: &[wire::RunSummary]) {
         return;
     }
     for r in runs {
-        let outcome = if r.hosts.iter().any(|h| h.outcome == "failed") {
-            "FAILED"
+        // Anything a human must look at, not just a failure: a held,
+        // locked-out, or cancelled run printed "ok" before.
+        let outcome = if r.hosts.iter().any(|h| h.outcome.needs_attention()) {
+            "ATTENTION"
         } else {
             "ok"
         };
@@ -572,7 +574,7 @@ async fn check_once(cli: &Cli, only: Option<String>, state_dir: Option<PathBuf>)
             runner::execute(&cfg.state_dir, w, &cfg.notify, plan, &log_tx, cancel_rx).await;
         let time = record.finished.unwrap_or_else(state::now_unix);
         for hr in &record.hosts {
-            any_failed |= hr.outcome == "failed";
+            any_failed |= hr.outcome == wire::Outcome::Failed;
             state
                 .watch_mut(&w.name)
                 .hosts

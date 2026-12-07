@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use deptui_core::host::build_ssh_target;
 
 use crate::config::{AgentConfig, Cadence, WatchConfig};
-use crate::notify::{self, Event};
+use crate::notify::{self, Event, EventKind};
 use crate::runner::{self, check_reachable, RunPlan};
 use crate::state::{now_unix, AgentState};
 use crate::wire;
@@ -397,7 +397,7 @@ impl Daemon {
                         }
                         notify::dispatch(
                             &self.cfg.notify,
-                            Event::new("unreachable", &w.name, Some(host), "", u.headline()),
+                            Event::new(EventKind::Unreachable, &w.name, Some(host), "", u.headline()),
                         );
                     }
                 }
@@ -1019,7 +1019,7 @@ impl Daemon {
         let had_offline = record
             .hosts
             .iter()
-            .any(|h| wire::OfflineKind::from_outcome(&h.outcome).is_some());
+            .any(|h| h.outcome.pending_kind().is_some());
         self.state.push_run(&watch, record);
         self.running = None;
         self.save_state();

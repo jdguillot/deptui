@@ -11,14 +11,14 @@ use tokio::sync::{broadcast, watch};
 use std::process::Stdio;
 use std::time::Duration;
 
-use deptui_core::agentwire::OfflineKind;
+use deptui_core::agentwire::{OfflineKind, Outcome};
 use deptui_core::askpass::AskpassEnv;
 use deptui_core::deploy::{self, DeployRequest, LogLine, ProfileInfo};
 use deptui_core::flake;
 use deptui_core::host::build_ssh_target;
 
 use crate::config::{NotifyConfig, WatchConfig};
-use crate::notify::{self, Event};
+use crate::notify::{self, Event, EventKind};
 use crate::state::{now_unix, HostRun, RunRecord, MAX_RUN_LOG};
 
 /// Hosts to push in this run and why the others were left out is the
@@ -210,20 +210,9 @@ pub async fn check_reachable(
 /// occurred, not just ok/failed ("0 ok, 0 failed" for a run that held
 /// one host buried the actual result).
 pub fn summarize_outcomes(hosts: &[HostRun]) -> String {
-    let count = |what: &str| hosts.iter().filter(|h| h.outcome == what).count();
     let mut parts = Vec::new();
-    for what in [
-        "ok",
-        "adopted",
-        "held",
-        "offline",
-        "denied",
-        "stalled",
-        "failed",
-        "cancelled",
-        "skipped",
-    ] {
-        let n = count(what);
+    for what in Outcome::ALL {
+        let n = hosts.iter().filter(|h| h.outcome == what).count();
         if n > 0 {
             parts.push(format!("{n} {what}"));
         }
@@ -340,7 +329,7 @@ pub async fn execute(
             for host in &plan.hosts {
                 record.hosts.push(HostRun {
                     host: host.name.clone(),
-                    outcome: "failed".into(),
+                    outcome: Outcome::Failed,
                     message: Some(msg.clone()),
                     target: None,
                     toplevels: Default::default(),
@@ -348,7 +337,7 @@ pub async fn execute(
                 notify::dispatch(
                     notify_cfg,
                     Event::new(
-                        "failure",
+                        EventKind::Failure,
                         &watch.name,
                         Some(&host.name),
                         &plan.rev,
@@ -370,7 +359,7 @@ pub async fn execute(
         if cancelled || *cancel_rx.borrow() {
             record.hosts.push(HostRun {
                 host: host.clone(),
-                outcome: "cancelled".into(),
+                outcome: Outcome::Cancelled,
                 message: Some("run cancelled before this host started".into()),
                 target: None,
                 toplevels: Default::default(),
@@ -399,7 +388,7 @@ pub async fn execute(
                 );
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: "adopted".into(),
+                    outcome: Outcome::Adopted,
                     message: None,
                     target: None,
                     toplevels,
@@ -415,14 +404,14 @@ pub async fn execute(
                 );
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: "held".into(),
+                    outcome: Outcome::Held,
                     message: Some(message.clone()),
                     target: None,
                     toplevels: Default::default(),
                 });
                 notify::dispatch(
                     notify_cfg,
-                    Event::new("held", &watch.name, Some(host), &plan.rev, message),
+                    Event::new(EventKind::Held, &watch.name, Some(host), &plan.rev, message),
                 );
             }
             Ok(DeployOutcome::Cancelled) => {
@@ -435,7 +424,7 @@ pub async fn execute(
                 // notification spam.
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: "cancelled".into(),
+                    outcome: Outcome::Cancelled,
                     message: Some("cancelled by user".into()),
                     target: None,
                     toplevels: Default::default(),
@@ -477,7 +466,7 @@ pub async fn execute(
                     notify::dispatch(
                         notify_cfg,
                         Event::new(
-                            "unreachable",
+                            EventKind::Unreachable,
                             &watch.name,
                             Some(host),
                             &plan.rev,
@@ -487,7 +476,7 @@ pub async fn execute(
                 }
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: kind.outcome().into(),
+                    outcome: kind.outcome(),
                     message: Some(message),
                     target: Some(target),
                     toplevels: Default::default(),
@@ -500,7 +489,7 @@ pub async fn execute(
                 );
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: "ok".into(),
+                    outcome: Outcome::Ok,
                     message: None,
                     target: None,
                     toplevels,
@@ -508,7 +497,7 @@ pub async fn execute(
                 notify::dispatch(
                     notify_cfg,
                     Event::new(
-                        "success",
+                        EventKind::Success,
                         &watch.name,
                         Some(host),
                         &plan.rev,
@@ -524,14 +513,14 @@ pub async fn execute(
                 );
                 record.hosts.push(HostRun {
                     host: host.clone(),
-                    outcome: "failed".into(),
+                    outcome: Outcome::Failed,
                     message: Some(msg.clone()),
                     target: None,
                     toplevels: Default::default(),
                 });
                 notify::dispatch(
                     notify_cfg,
-                    Event::new("failure", &watch.name, Some(host), &plan.rev, msg),
+                    Event::new(EventKind::Failure, &watch.name, Some(host), &plan.rev, msg),
                 );
             }
         }
@@ -718,7 +707,7 @@ async fn deploy_host(
     notify::dispatch(
         notify_cfg,
         Event::new(
-            "start",
+            EventKind::Start,
             &watch.name,
             Some(host),
             rev,
@@ -838,21 +827,21 @@ mod tests {
 
     #[test]
     fn outcome_summary_names_every_category() {
-        let hr = |outcome: &str| HostRun {
+        let hr = |outcome: Outcome| HostRun {
             host: "h".into(),
-            outcome: outcome.into(),
+            outcome,
             message: None,
             target: None,
             toplevels: Default::default(),
         };
         assert_eq!(summarize_outcomes(&[]), "nothing to do");
-        assert_eq!(summarize_outcomes(&[hr("held")]), "1 held");
+        assert_eq!(summarize_outcomes(&[hr(Outcome::Held)]), "1 held");
         assert_eq!(
-            summarize_outcomes(&[hr("ok"), hr("ok"), hr("offline"), hr("failed")]),
+            summarize_outcomes(&[hr(Outcome::Ok), hr(Outcome::Ok), hr(Outcome::Offline), hr(Outcome::Failed)]),
             "2 ok, 1 offline, 1 failed"
         );
-        assert_eq!(summarize_outcomes(&[hr("denied")]), "1 denied");
-        assert_eq!(summarize_outcomes(&[hr("stalled")]), "1 stalled");
+        assert_eq!(summarize_outcomes(&[hr(Outcome::Denied)]), "1 denied");
+        assert_eq!(summarize_outcomes(&[hr(Outcome::Stalled)]), "1 stalled");
     }
 
     #[test]

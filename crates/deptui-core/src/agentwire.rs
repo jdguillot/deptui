@@ -75,23 +75,101 @@ impl OfflineKind {
         }
     }
 
-    /// The per-host run outcome string that records this kind.
-    pub fn outcome(self) -> &'static str {
+    /// The per-host run outcome that records this kind.
+    pub fn outcome(self) -> Outcome {
         match self {
-            Self::Down => "offline",
+            Self::Down => Outcome::Offline,
+            Self::Denied => Outcome::Denied,
+            Self::Stalled => Outcome::Stalled,
+        }
+    }
+}
+
+/// What one deploy round did to one host. Serialised as the lowercase
+/// variant name — the same strings the agent wrote when this was a
+/// bare `String`, so old state files and older agents still parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    /// Deployed.
+    Ok,
+    /// Already running the watched revision; recorded without deploying.
+    Adopted,
+    /// Target differs from the repo; the agent refused to overwrite it.
+    Held,
+    /// Pending: nobody answered ([`OfflineKind::Down`]).
+    Offline,
+    /// Pending: sshd answered and refused ([`OfflineKind::Denied`]).
+    Denied,
+    /// Pending: port open, no handshake ([`OfflineKind::Stalled`]).
+    Stalled,
+    /// The deploy ran and failed; the host is parked at this revision.
+    Failed,
+    /// The user cancelled the run; parked like a failure.
+    Cancelled,
+    /// A string this build doesn't know (a newer agent). Changes nothing.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Outcome {
+    /// Every outcome, in the order run summaries list them.
+    pub const ALL: [Self; 9] = [
+        Self::Ok,
+        Self::Adopted,
+        Self::Held,
+        Self::Offline,
+        Self::Denied,
+        Self::Stalled,
+        Self::Failed,
+        Self::Cancelled,
+        Self::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Adopted => "adopted",
+            Self::Held => "held",
+            Self::Offline => "offline",
             Self::Denied => "denied",
             Self::Stalled => "stalled",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
         }
     }
 
-    /// Inverse of [`Self::outcome`]; `None` for non-pending outcomes.
-    pub fn from_outcome(outcome: &str) -> Option<Self> {
-        match outcome {
-            "offline" => Some(Self::Down),
-            "denied" => Some(Self::Denied),
-            "stalled" => Some(Self::Stalled),
+    /// The pending kind, for the three outcomes that leave the update
+    /// pending; `None` otherwise.
+    pub fn pending_kind(self) -> Option<OfflineKind> {
+        match self {
+            Self::Offline => Some(OfflineKind::Down),
+            Self::Denied => Some(OfflineKind::Denied),
+            Self::Stalled => Some(OfflineKind::Stalled),
             _ => None,
         }
+    }
+
+    /// Ended with the host in good standing (deployed or adopted).
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::Ok | Self::Adopted)
+    }
+
+    /// Needs a human's attention: a hold, a park, or a host that
+    /// answered and won't let the agent in. A sleeping host resolves
+    /// itself; an unknown outcome is a newer agent's business.
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            Self::Held | Self::Denied | Self::Stalled | Self::Failed | Self::Cancelled
+        )
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -153,14 +231,11 @@ impl HostStatus {
     }
 }
 
-/// Per-host outcome inside a run: `"ok"`, `"adopted"`, `"held"`,
-/// `"offline"`, `"denied"`, `"stalled"`, `"failed"`, `"cancelled"`,
-/// or `"skipped"` (see [`OfflineKind::outcome`] for the pending
-/// three).
+/// Per-host outcome inside a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostRun {
     pub host: String,
-    pub outcome: String,
+    pub outcome: Outcome,
     #[serde(default)]
     pub message: Option<String>,
 }
@@ -192,4 +267,40 @@ pub struct OkReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorReply {
     pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The enum replaced a bare string on disk and on the wire: every
+    /// variant must serialise to exactly the string it used to be.
+    #[test]
+    fn outcome_serialises_as_the_old_strings() {
+        for o in Outcome::ALL {
+            if o == Outcome::Unknown {
+                continue;
+            }
+            let json = serde_json::to_string(&o).unwrap();
+            assert_eq!(json, format!("\"{}\"", o.as_str()));
+            let back: Outcome = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, o);
+        }
+    }
+
+    #[test]
+    fn unknown_outcome_strings_parse_instead_of_failing() {
+        // "skipped" was documented but never produced; a newer agent
+        // may add outcomes. Neither may break an older client.
+        let o: Outcome = serde_json::from_str("\"skipped\"").unwrap();
+        assert_eq!(o, Outcome::Unknown);
+    }
+
+    #[test]
+    fn pending_kinds_round_trip_through_outcome() {
+        for k in [OfflineKind::Down, OfflineKind::Denied, OfflineKind::Stalled] {
+            assert_eq!(k.outcome().pending_kind(), Some(k));
+        }
+        assert_eq!(Outcome::Failed.pending_kind(), None);
+    }
 }

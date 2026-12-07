@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use deptui_core::agentwire::OfflineKind;
+use deptui_core::agentwire::{OfflineKind, Outcome};
 use serde::{Deserialize, Serialize};
 
 /// Bump when the layout changes incompatibly; older files are discarded
@@ -125,8 +125,8 @@ impl HostState {
     /// success clears, what a failure parks, and what a pending round
     /// supersedes.
     pub fn apply_outcome(&mut self, hr: &HostRun, rev: &str, time: u64) {
-        match hr.outcome.as_str() {
-            "ok" | "adopted" => {
+        match hr.outcome {
+            Outcome::Ok | Outcome::Adopted => {
                 self.deployed = Some(Stamp {
                     rev: rev.to_string(),
                     time,
@@ -140,13 +140,13 @@ impl HostState {
                 self.approved = false;
                 self.deployed_toplevels = hr.toplevels.clone();
             }
-            "held" => {
+            Outcome::Held => {
                 self.held = Some(Stamp {
                     rev: rev.to_string(),
                     time,
                 });
             }
-            "failed" => {
+            Outcome::Failed => {
                 self.failed = Some(FailStamp {
                     rev: rev.to_string(),
                     time,
@@ -157,12 +157,12 @@ impl HostState {
                 // surviving a failure would retry every poll.
                 self.approved = false;
             }
-            "offline" | "denied" | "stalled" => {
+            Outcome::Offline | Outcome::Denied | Outcome::Stalled => {
                 self.offline = Some(OfflineStamp {
                     rev: rev.to_string(),
                     time,
                     target: hr.target.clone().unwrap_or_default(),
-                    kind: OfflineKind::from_outcome(&hr.outcome).unwrap_or_default(),
+                    kind: hr.outcome.pending_kind().unwrap_or_default(),
                 });
                 // Reaching this round means the park at the older
                 // revision is over (see `failed`).
@@ -172,7 +172,7 @@ impl HostState {
             // A cancel parks the host exactly like a failure — the run
             // must not quietly resume at the next poll — but the
             // message tells the user it was their call.
-            "cancelled" => {
+            Outcome::Cancelled => {
                 self.failed = Some(FailStamp {
                     rev: rev.to_string(),
                     time,
@@ -181,7 +181,8 @@ impl HostState {
                 self.offline = None;
                 self.approved = false;
             }
-            _ => {}
+            // A newer agent's outcome: leave the standing state alone.
+            Outcome::Unknown => {}
         }
     }
 }
@@ -213,15 +214,14 @@ pub struct RunRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostRun {
     pub host: String,
-    /// `"ok"`, `"failed"`, `"offline"`, or `"skipped"`.
-    pub outcome: String,
+    pub outcome: Outcome,
     #[serde(default)]
     pub message: Option<String>,
-    /// For `"offline"`: the resolved ssh target, so the daemon can
+    /// For the pending outcomes: the resolved ssh target, so the daemon can
     /// store it in [`OfflineStamp`] without re-resolving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// For `"ok"`/`"adopted"`: the remote profile paths the run left
+    /// For [`Outcome::Ok`]/[`Outcome::Adopted`]: the remote profile paths the run left
     /// (or found) active, recorded into
     /// [`HostState::deployed_toplevels`]. Empty when the read-back
     /// failed — the guard disarms rather than holding on stale data.
@@ -327,10 +327,10 @@ fn state_path(dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn run(outcome: &str, message: Option<&str>) -> HostRun {
+    fn run(outcome: Outcome, message: Option<&str>) -> HostRun {
         HostRun {
             host: "web".into(),
-            outcome: outcome.into(),
+            outcome,
             message: message.map(str::to_string),
             target: Some("root@web.lan".into()),
             toplevels: Default::default(),
@@ -340,11 +340,11 @@ mod tests {
     #[test]
     fn pending_round_supersedes_older_park() {
         let mut hs = HostState::default();
-        hs.apply_outcome(&run("failed", Some("boom")), "aaaa", 1);
+        hs.apply_outcome(&run(Outcome::Failed, Some("boom")), "aaaa", 1);
         assert_eq!(hs.failed.as_ref().unwrap().rev, "aaaa");
 
         // A newer revision finds the host down: pending, park over.
-        hs.apply_outcome(&run("offline", Some("Connection refused")), "bbbb", 2);
+        hs.apply_outcome(&run(Outcome::Offline, Some("Connection refused")), "bbbb", 2);
         assert!(hs.failed.is_none(), "stale failure survived: {hs:?}");
         let off = hs.offline.as_ref().unwrap();
         assert_eq!(off.rev, "bbbb");
@@ -354,15 +354,15 @@ mod tests {
         // Locked out: same pending shape, flagged so it isn't drawn
         // as a sleeping host.
         hs.apply_outcome(
-            &run("denied", Some("Permission denied (publickey)")),
+            &run(Outcome::Denied, Some("Permission denied (publickey)")),
             "bbbb",
             3,
         );
         assert_eq!(hs.offline.as_ref().unwrap().kind, OfflineKind::Denied);
-        hs.apply_outcome(&run("stalled", Some("banner exchange")), "bbbb", 3);
+        hs.apply_outcome(&run(Outcome::Stalled, Some("banner exchange")), "bbbb", 3);
         assert_eq!(hs.offline.as_ref().unwrap().kind, OfflineKind::Stalled);
         hs.apply_outcome(
-            &run("denied", Some("Permission denied (publickey)")),
+            &run(Outcome::Denied, Some("Permission denied (publickey)")),
             "bbbb",
             3,
         );
@@ -372,7 +372,7 @@ mod tests {
         );
 
         // A success clears every standing complaint, ssh's included.
-        hs.apply_outcome(&run("ok", None), "bbbb", 4);
+        hs.apply_outcome(&run(Outcome::Ok, None), "bbbb", 4);
         assert!(hs.offline.is_none());
         assert!(hs.unreachable.is_none());
         assert_eq!(hs.deployed.as_ref().unwrap().rev, "bbbb");
@@ -381,8 +381,8 @@ mod tests {
     #[test]
     fn failure_after_pending_parks_and_clears_pending() {
         let mut hs = HostState::default();
-        hs.apply_outcome(&run("offline", Some("down")), "aaaa", 1);
-        hs.apply_outcome(&run("failed", Some("boom")), "aaaa", 2);
+        hs.apply_outcome(&run(Outcome::Offline, Some("down")), "aaaa", 1);
+        hs.apply_outcome(&run(Outcome::Failed, Some("boom")), "aaaa", 2);
         assert!(hs.offline.is_none());
         assert_eq!(hs.failed.as_ref().unwrap().message, "boom");
     }

@@ -22,7 +22,7 @@ pub fn summary_from_record(watch: &str, r: &RunRecord) -> RunSummary {
             .iter()
             .map(|h| HostRun {
                 host: h.host.clone(),
-                outcome: h.outcome.clone(),
+                outcome: h.outcome,
                 message: h.message.clone(),
             })
             .collect(),
