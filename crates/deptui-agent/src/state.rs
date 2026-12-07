@@ -450,7 +450,10 @@ mod tests {
     }
 
     fn stamp(rev: &str) -> Option<Stamp> {
-        Some(Stamp { rev: rev.into(), time: 1 })
+        Some(Stamp {
+            rev: rev.into(),
+            time: 1,
+        })
     }
 
     fn plan_one(hs: HostState, rev: &str) -> RoundPlan {
@@ -462,16 +465,39 @@ mod tests {
     #[test]
     fn plan_round_skips_with_a_reason() {
         let cases = [
-            (HostState { paused: true, ..Default::default() }, SkipReason::Paused),
-            (HostState { deployed: stamp("r1"), ..Default::default() }, SkipReason::AlreadyDeployed),
             (
                 HostState {
-                    failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "boom".into(), cancelled: None }),
+                    paused: true,
+                    ..Default::default()
+                },
+                SkipReason::Paused,
+            ),
+            (
+                HostState {
+                    deployed: stamp("r1"),
+                    ..Default::default()
+                },
+                SkipReason::AlreadyDeployed,
+            ),
+            (
+                HostState {
+                    failed: Some(FailStamp {
+                        rev: "r1".into(),
+                        time: 1,
+                        message: "boom".into(),
+                        cancelled: None,
+                    }),
                     ..Default::default()
                 },
                 SkipReason::Parked,
             ),
-            (HostState { held: stamp("r1"), ..Default::default() }, SkipReason::Held),
+            (
+                HostState {
+                    held: stamp("r1"),
+                    ..Default::default()
+                },
+                SkipReason::Held,
+            ),
         ];
         for (hs, why) in cases {
             let plan = plan_one(hs, "r1");
@@ -493,7 +519,12 @@ mod tests {
     fn plan_round_new_revision_re_probes_park_and_hold() {
         let hs = HostState {
             held: stamp("r1"),
-            failed: Some(FailStamp { rev: "r1".into(), time: 1, message: String::new(), cancelled: None }),
+            failed: Some(FailStamp {
+                rev: "r1".into(),
+                time: 1,
+                message: String::new(),
+                cancelled: None,
+            }),
             ..Default::default()
         };
         let plan = plan_one(hs, "r2");
@@ -505,19 +536,36 @@ mod tests {
         let mut toplevels = BTreeMap::new();
         toplevels.insert("system".into(), "/nix/store/x".into());
         for hs in [
-            HostState { held: stamp("r1"), ..Default::default() },
+            HostState {
+                held: stamp("r1"),
+                ..Default::default()
+            },
             HostState {
                 deployed: stamp("r0"),
-                failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "cancelled".into(), cancelled: None }),
+                failed: Some(FailStamp {
+                    rev: "r1".into(),
+                    time: 1,
+                    message: "cancelled".into(),
+                    cancelled: None,
+                }),
                 deployed_toplevels: toplevels.clone(),
                 ..Default::default()
             },
         ] {
-            let plan = plan_one(HostState { approved: true, ..hs }, "r1");
+            let plan = plan_one(
+                HostState {
+                    approved: true,
+                    ..hs
+                },
+                "r1",
+            );
             assert_eq!(plan.run.len(), 1, "approval must let the host run");
             let p = &plan.run[0];
             assert!(!p.adopt, "approval turns adopt into a real deploy");
-            assert!(p.recorded_toplevels.is_empty(), "approval disarms the drift guard");
+            assert!(
+                p.recorded_toplevels.is_empty(),
+                "approval disarms the drift guard"
+            );
         }
     }
 
@@ -563,7 +611,11 @@ mod tests {
         assert_eq!(hs.failed.as_ref().unwrap().rev, "aaaa");
 
         // A newer revision finds the host down: pending, park over.
-        hs.apply_outcome(&run(Outcome::Offline, Some("Connection refused")), "bbbb", 2);
+        hs.apply_outcome(
+            &run(Outcome::Offline, Some("Connection refused")),
+            "bbbb",
+            2,
+        );
         assert!(hs.failed.is_none(), "stale failure survived: {hs:?}");
         let off = hs.offline.as_ref().unwrap();
         assert_eq!(off.rev, "bbbb");

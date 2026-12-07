@@ -295,7 +295,8 @@ impl HostStatus {
                     Tone::Warning,
                 ));
             } else {
-                let mut seg = Segment::new(format!("failed {}", short_rev(rev)), Tone::Error).strong();
+                let mut seg =
+                    Segment::new(format!("failed {}", short_rev(rev)), Tone::Error).strong();
                 seg.detail = self
                     .failed_message
                     .as_deref()
@@ -352,7 +353,11 @@ impl HostStatus {
         // An approval with no hold to fold into (unadopted, or
         // unlocking a failed/cancelled park) gets its own segment.
         if self.approved && self.held_rev.is_none() {
-            let mut s = Segment::new("approved — takes the next update round".into(), Tone::Accent).strong();
+            let mut s = Segment::new(
+                "approved — takes the next update round".into(),
+                Tone::Accent,
+            )
+            .strong();
             s.action = Some(Action::Revoke);
             out.push(s);
         }
@@ -573,15 +578,61 @@ mod tests {
         type Setup = Box<dyn Fn(&mut HostStatus)>;
         let cases: Vec<(&str, Vec<Setup>, HostVerdict)> = vec![
             ("empty", vec![], HostVerdict::Never),
-            ("deployed", vec![Box::new(|h| h.deployed_rev = rev())], HostVerdict::Deployed),
-            ("paused over deployed", vec![Box::new(|h| h.deployed_rev = rev()), Box::new(|h| h.paused = true)], HostVerdict::Paused),
-            ("offline over paused", vec![Box::new(|h| h.paused = true), Box::new(pending(OfflineKind::Down))], HostVerdict::Offline),
-            ("held over offline", vec![Box::new(pending(OfflineKind::Down)), Box::new(held)], HostVerdict::Held),
-            ("denied over held", vec![Box::new(held), Box::new(pending(OfflineKind::Denied))], HostVerdict::Denied),
-            ("stalled over held", vec![Box::new(held), Box::new(pending(OfflineKind::Stalled))], HostVerdict::Stalled),
-            ("failed over denied", vec![Box::new(pending(OfflineKind::Denied)), Box::new(failed)], HostVerdict::Failed),
-            ("approved over failed", vec![Box::new(failed), Box::new(|h| h.approved = true)], HostVerdict::Approved),
-            ("approved over held on a deployed host", vec![Box::new(|h| h.deployed_rev = rev()), Box::new(held), Box::new(|h| h.approved = true)], HostVerdict::Approved),
+            (
+                "deployed",
+                vec![Box::new(|h| h.deployed_rev = rev())],
+                HostVerdict::Deployed,
+            ),
+            (
+                "paused over deployed",
+                vec![
+                    Box::new(|h| h.deployed_rev = rev()),
+                    Box::new(|h| h.paused = true),
+                ],
+                HostVerdict::Paused,
+            ),
+            (
+                "offline over paused",
+                vec![
+                    Box::new(|h| h.paused = true),
+                    Box::new(pending(OfflineKind::Down)),
+                ],
+                HostVerdict::Offline,
+            ),
+            (
+                "held over offline",
+                vec![Box::new(pending(OfflineKind::Down)), Box::new(held)],
+                HostVerdict::Held,
+            ),
+            (
+                "denied over held",
+                vec![Box::new(held), Box::new(pending(OfflineKind::Denied))],
+                HostVerdict::Denied,
+            ),
+            (
+                "stalled over held",
+                vec![Box::new(held), Box::new(pending(OfflineKind::Stalled))],
+                HostVerdict::Stalled,
+            ),
+            (
+                "failed over denied",
+                vec![Box::new(pending(OfflineKind::Denied)), Box::new(failed)],
+                HostVerdict::Failed,
+            ),
+            (
+                "approved over failed",
+                vec![Box::new(failed), Box::new(|h| h.approved = true)],
+                HostVerdict::Approved,
+            ),
+            (
+                "approved over held on a deployed host",
+                vec![
+                    Box::new(|h| h.deployed_rev = rev()),
+                    Box::new(held),
+                    Box::new(|h| h.approved = true),
+                ],
+                HostVerdict::Approved,
+            ),
         ];
         for (name, setup, want) in cases {
             let mut h = host();
@@ -619,9 +670,15 @@ mod tests {
         h.approved = true;
         let segs = h.segments(&|_| "now".into());
         assert!(segs.iter().all(|s| !s.text.starts_with("HELD")));
-        let ok = segs.iter().find(|s| s.text.starts_with("approved 1234567890")).unwrap();
+        let ok = segs
+            .iter()
+            .find(|s| s.text.starts_with("approved 1234567890"))
+            .unwrap();
         assert_eq!((ok.tone, ok.action), (Tone::Accent, Some(Action::Revoke)));
-        assert_eq!(segs.iter().filter(|s| s.text.contains("approved")).count(), 1);
+        assert_eq!(
+            segs.iter().filter(|s| s.text.contains("approved")).count(),
+            1
+        );
     }
 
     #[test]

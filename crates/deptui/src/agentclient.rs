@@ -156,10 +156,59 @@ pub async fn fetch_status(target: &str, askpass: &AskpassEnv) -> Result<agentwir
     serde_json::from_slice(&bytes).context("parsing agent status JSON")
 }
 
-/// Run a mutating verb (`kick`, `pause`, `resume`, `deploy …`) and
-/// return the agent's human ack line.
-pub async fn op(target: &str, askpass: &AskpassEnv, verb_args: &[&str]) -> Result<String> {
-    let bytes = run_verb(target, askpass, verb_args).await?;
+/// A mutating request to the agent. Typed so the TUI never builds
+/// CLI argument vectors by hand; [`Verb::args`] is the one place that
+/// knows the `deptui-agent` command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verb {
+    /// Poll every watch now.
+    Kick,
+    /// Stop the run in flight.
+    Cancel,
+    /// Pause/resume the whole agent.
+    PauseAll,
+    ResumeAll,
+    /// Pause/resume one host of one watch.
+    Pause {
+        watch: String,
+        host: String,
+    },
+    Resume {
+        watch: String,
+        host: String,
+    },
+    /// Approve a host for the next update round, or withdraw it.
+    Approve {
+        watch: String,
+        host: String,
+    },
+    Revoke {
+        watch: String,
+        host: String,
+    },
+}
+
+impl Verb {
+    pub fn args(&self) -> Vec<String> {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match self {
+            Self::Kick => v(&["kick"]),
+            Self::Cancel => v(&["cancel"]),
+            Self::PauseAll => v(&["pause"]),
+            Self::ResumeAll => v(&["resume"]),
+            Self::Pause { watch, host } => v(&["pause", "--host", host, "--watch", watch]),
+            Self::Resume { watch, host } => v(&["resume", "--host", host, "--watch", watch]),
+            Self::Approve { watch, host } => v(&["approve", host, "--watch", watch]),
+            Self::Revoke { watch, host } => v(&["approve", host, "--watch", watch, "--revoke"]),
+        }
+    }
+}
+
+/// Run a mutating verb and return the agent's human ack line.
+pub async fn op(target: &str, askpass: &AskpassEnv, verb: &Verb) -> Result<String> {
+    let args = verb.args();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let bytes = run_verb(target, askpass, &refs).await?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
@@ -262,4 +311,38 @@ pub async fn fetch_run_log(
         .lines()
         .map(str::to_string)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The argument vectors must match the agent CLI's clap layout.
+    #[test]
+    fn verbs_render_the_agent_command_line() {
+        let wh = || ("infra".to_string(), "web".to_string());
+        let (watch, host) = wh();
+        assert_eq!(Verb::Kick.args(), ["kick"]);
+        assert_eq!(Verb::PauseAll.args(), ["pause"]);
+        assert_eq!(
+            Verb::Pause {
+                watch: watch.clone(),
+                host: host.clone()
+            }
+            .args(),
+            ["pause", "--host", "web", "--watch", "infra"]
+        );
+        assert_eq!(
+            Verb::Approve {
+                watch: watch.clone(),
+                host: host.clone()
+            }
+            .args(),
+            ["approve", "web", "--watch", "infra"]
+        );
+        assert_eq!(
+            Verb::Revoke { watch, host }.args(),
+            ["approve", "web", "--watch", "infra", "--revoke"]
+        );
+    }
 }

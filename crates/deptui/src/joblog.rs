@@ -25,6 +25,18 @@ pub struct LogEntry {
     pub kind: LogKind,
 }
 
+/// The most lines a log buffer keeps — main and agent alike. Its only
+/// growing state, so the one cap is the memory bound.
+pub const MAX_LINES: usize = 2000;
+
+/// Drop the oldest entries past [`MAX_LINES`].
+pub fn cap(buf: &mut Vec<LogEntry>) {
+    let excess = buf.len().saturating_sub(MAX_LINES);
+    if excess > 0 {
+        buf.drain(..excess);
+    }
+}
+
 /// Whether the visual selection in the job log is character-level or line-level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisualMode {

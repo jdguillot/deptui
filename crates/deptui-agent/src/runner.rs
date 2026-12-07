@@ -837,7 +837,12 @@ mod tests {
         assert_eq!(summarize_outcomes(&[]), "nothing to do");
         assert_eq!(summarize_outcomes(&[hr(Outcome::Held)]), "1 held");
         assert_eq!(
-            summarize_outcomes(&[hr(Outcome::Ok), hr(Outcome::Ok), hr(Outcome::Offline), hr(Outcome::Failed)]),
+            summarize_outcomes(&[
+                hr(Outcome::Ok),
+                hr(Outcome::Ok),
+                hr(Outcome::Offline),
+                hr(Outcome::Failed)
+            ]),
             "2 ok, 1 offline, 1 failed"
         );
         assert_eq!(summarize_outcomes(&[hr(Outcome::Denied)]), "1 denied");

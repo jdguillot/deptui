@@ -412,19 +412,15 @@ fn print_status(s: &wire::AgentStatus) {
                         Some(wire::Action::Approve) => {
                             text.push_str(&format!(" (`deptui-agent approve {}`)", h.name))
                         }
-                        Some(wire::Action::Revoke) => text
-                            .push_str(&format!(" (`deptui-agent approve {} --revoke`)", h.name)),
+                        Some(wire::Action::Revoke) => {
+                            text.push_str(&format!(" (`deptui-agent approve {} --revoke`)", h.name))
+                        }
                         None => {}
                     }
                     text
                 })
                 .collect();
-            println!(
-                "  {} {}: {}",
-                h.verdict().glyph(),
-                h.name,
-                bits.join("; ")
-            );
+            println!("  {} {}: {}", h.verdict().glyph(), h.name, bits.join("; "));
         }
     }
 }

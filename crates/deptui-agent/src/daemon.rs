@@ -397,7 +397,13 @@ impl Daemon {
                         }
                         notify::dispatch(
                             &self.cfg.notify,
-                            Event::new(EventKind::Unreachable, &w.name, Some(host), "", u.headline()),
+                            Event::new(
+                                EventKind::Unreachable,
+                                &w.name,
+                                Some(host),
+                                "",
+                                u.headline(),
+                            ),
                         );
                     }
                 }

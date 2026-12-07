@@ -207,7 +207,13 @@ mod tests {
 
     #[test]
     fn titles_name_host_and_watch() {
-        let e = Event::new(EventKind::Failure, "infra", Some("web"), "abc", String::new());
+        let e = Event::new(
+            EventKind::Failure,
+            "infra",
+            Some("web"),
+            "abc",
+            String::new(),
+        );
         assert_eq!(e.title(), "deploy failed: web (infra)");
     }
 }

@@ -731,7 +731,8 @@ fn agent_view_survives_empty_status_and_errors() {
 fn managed_hosts_get_agent_badges_and_title_notice() {
     use deptui_core::agentwire::HostVerdict;
     let mut app = app_with_agent();
-    app.agent_managed.insert("alpha".into(), HostVerdict::Offline);
+    app.agent_managed
+        .insert("alpha".into(), HostVerdict::Offline);
     app.agent_managed.insert("beta".into(), HostVerdict::Failed);
     let out = render(&mut app, 120, 40);
     assert!(out.contains("[agent~]"), "offline badge missing: {out}");
@@ -756,9 +757,13 @@ fn managed_hosts_get_agent_badges_and_title_notice() {
         assert!(!out.contains("[agent~]"), "{v:?} drawn as asleep: {out}");
     }
     // A user's own cancel is not a failure in the title notice.
-    app.agent_managed.insert("beta".into(), HostVerdict::Cancelled);
+    app.agent_managed
+        .insert("beta".into(), HostVerdict::Cancelled);
     let out = render(&mut app, 120, 40);
-    assert!(!out.contains("deploy(s) failed"), "cancel counted as failure: {out}");
+    assert!(
+        !out.contains("deploy(s) failed"),
+        "cancel counted as failure: {out}"
+    );
 }
 
 /// Q28(b): the confirm popup warns when the agent manages a host in
@@ -766,8 +771,10 @@ fn managed_hosts_get_agent_badges_and_title_notice() {
 #[test]
 fn confirm_popup_warns_about_agent_managed_hosts() {
     let mut app = app_with_agent();
-    app.agent_managed
-        .insert("alpha".into(), deptui_core::agentwire::HostVerdict::Deployed);
+    app.agent_managed.insert(
+        "alpha".into(),
+        deptui_core::agentwire::HostVerdict::Deployed,
+    );
     app.input = InputMode::ConfirmDeploy {
         hosts: vec!["alpha".into()],
         mode: Mode::Switch,

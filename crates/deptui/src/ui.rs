@@ -355,7 +355,11 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
             "[x to cancel]",
             Style::default().fg(theme::MUTED),
         ));
-    } else if app.agent_managed.values().any(|v| *v == HostVerdict::Failed) {
+    } else if app
+        .agent_managed
+        .values()
+        .any(|v| *v == HostVerdict::Failed)
+    {
         let n = app
             .agent_managed
             .values()
@@ -584,8 +588,13 @@ fn draw_host_list(frame: &mut Frame, area: Rect, app: &App) {
             // reinforces; bare = managed and fine.
             if let Some(v) = app.agent_managed.get(&node.name) {
                 let (label, color) = match v {
-                    HostVerdict::Deployed | HostVerdict::Never => (" [agent]".to_string(), theme::ACCENT),
-                    v => (format!(" [agent{}]", v.glyph()), tone_style(v.tone()).fg.unwrap_or(theme::ACCENT)),
+                    HostVerdict::Deployed | HostVerdict::Never => {
+                        (" [agent]".to_string(), theme::ACCENT)
+                    }
+                    v => (
+                        format!(" [agent{}]", v.glyph()),
+                        tone_style(v.tone()).fg.unwrap_or(theme::ACCENT),
+                    ),
                 };
                 row.push(Span::styled(
                     label,
@@ -3566,9 +3575,9 @@ fn approve_warning_line(app: &App, watch: &str, host: &str) -> Line<'static> {
         .and_then(|w| w.hosts.iter().find(|h| h.name == host))
         .map(|h| h.verdict());
     let what = match verdict {
-        Some(HostVerdict::Failed | HostVerdict::Cancelled) => format!(
-            " next round retries {host} ({watch}) at the revision it is parked on. "
-        ),
+        Some(HostVerdict::Failed | HostVerdict::Cancelled) => {
+            format!(" next round retries {host} ({watch}) at the revision it is parked on. ")
+        }
         Some(HostVerdict::Never) => format!(
             " next round deploys {host} ({watch}) without adopting first — whatever it \
              runs now is replaced. "
