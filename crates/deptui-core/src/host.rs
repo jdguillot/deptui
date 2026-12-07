@@ -3099,7 +3099,8 @@ mod describe_tests {
     #[test]
     fn describe_drift_suggests_build_args_for_local_builds() {
         let d = drift(BuildSite::Local, &["https://extra"], &[]);
-        let joined = d.describe("host")
+        let joined = d
+            .describe("host")
             .iter()
             .map(|(t, _)| t.as_str())
             .collect::<Vec<_>>()

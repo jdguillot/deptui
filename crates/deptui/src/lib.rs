@@ -8,8 +8,10 @@ pub use deptui_core::{askpass, deploy, flake, host, localhost, probe, ssh};
 
 pub mod agentclient;
 pub mod app;
+pub mod copysel;
 pub mod event;
 pub mod joblog;
+pub mod secret;
 pub mod settings;
 pub mod theme;
 pub mod ui;

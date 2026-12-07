@@ -76,6 +76,17 @@ blocks in the source modules:
   layout rows, and probe-report policy (`apply_probe`): the
   size → pkg-diff and drift → build-plan chains, error invalidation,
   progress lines landing host-tagged.
+- `app/agentview.rs` — the agent view's state, background results
+  and keys; `app.rs` tests include the log-key parity test (same keys
+  on both screens → same selection/search state).
+- `agentclient.rs` — `Verb::args` against the agent CLI layout.
+- `secret.rs` / `copysel.rs` — `SecretBuf` redaction and growth;
+  terminal-style copy extraction.
+- `agentwire.rs` (core) — `HostVerdict` precedence table, cancel
+  fallback for pre-0.20 agents, `segments` wording, `Outcome` serde
+  compatibility with the old strings.
+- `state.rs` (agent) — `plan_round` skip reasons, approval override,
+  adopt/drift-baseline choice, `record_round`.
 - `ui.rs` — `style_entry` round-trips a `host::ProgressLine` (the
   styled text equals the canonical text the producer formatted).
 
@@ -179,6 +190,15 @@ The flow is `flake → nodes → status → user action → deploy`.
 
 Key invariants worth knowing before touching the code:
 
+- **Agent host state has one ranking.** `HostStatus::verdict()` and
+  `HostStatus::segments()` in `agentwire` decide precedence, glyph,
+  tone and wording; views (agent rows, host-list badge, title notice,
+  `deptui-agent status`) only map `Tone` to colours. Don't rank
+  `HostStatus` fields in a view.
+- **Both log screens share one key handler.** `App::handle_log_key`
+  runs first on the main screen and in the agent view; add log
+  bindings there, never to one screen.
+
 - **`flake::discover` is shallow on purpose.** It applies a Nix function
   that strips `path` from each profile, so we don't force evaluation of
   every NixOS module just to draw the host list. If you add a field to
@@ -217,7 +237,7 @@ Key invariants worth knowing before touching the code:
   `has_inflight_work()` is false (no spinners to animate), so idle CPU
   is near zero.
 - **The deploy log is the only mutable buffer that grows.** It's capped
-  at 2000 lines in `App::push_log`. If you add other long-lived buffers,
+  at `joblog::MAX_LINES` (2000) by `joblog::cap`, main and agent log alike. If you add other long-lived buffers,
   cap them too.
 - **Log throughput is decoupled from frame rate.** `deploy` can emit
   output far faster than a full ratatui pass completes. The deploy arm
@@ -578,8 +598,9 @@ Key invariants worth knowing before touching the code:
   back to the 0.18 `offline_denied` bool) so no view greys them out
   as asleep. The probe's stderr is normalised to one line at the
   producer (`tidy_stderr`). Run outcomes fold into host state
-  through one function, `HostState::apply_outcome` (daemon and
-  oneshot `check` alike): a pending outcome clears an older `failed`
+  through one function, `HostState::apply_outcome` (via
+  `WatchState::record_round`; daemon and oneshot `check` alike, and
+  both plan rounds with `WatchState::plan_round`): a pending outcome clears an older `failed`
   park, a success clears `unreachable` — the rules that stop the
   status row stacking stale states.
 - **First encounter = adopt, not deploy.** A host with no recorded

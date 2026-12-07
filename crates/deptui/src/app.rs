@@ -24,14 +24,13 @@ use zeroize::Zeroizing;
 
 use crate::agentclient;
 use crate::askpass::{AskpassEnv, AskpassServer};
+pub use crate::copysel::{extract_copy_text, CopyPane, CopySel};
 use crate::deploy::{self, DeployRequest, LogLine, Mode, ProfileSel, Toggles};
 use crate::event::{spawn as spawn_events, AppEvent};
 use crate::flake::Node;
-use crate::host::{
-    BuildSite, HostStatus, LogKind, ProfileExtra, Reachability,
-    UpdateState,
-};
+use crate::host::{BuildSite, HostStatus, LogKind, ProfileExtra, Reachability, UpdateState};
 use crate::joblog;
+pub use crate::secret::SecretBuf;
 
 mod agentview;
 pub use crate::joblog::{LogEntry, VisualMode, VisualSel};
@@ -152,97 +151,6 @@ impl OverrideField {
     }
 }
 
-/// A password being typed into the prompt widget.
-///
-/// A plain `String` here leaked three ways, all of which matter given the
-/// lengths the rest of this file goes to (mlock, zeroize, core dumps
-/// disabled):
-///
-/// 1. `String::push` reallocates as it grows and frees the old buffer
-///    without wiping it, scattering plaintext prefixes across the heap.
-///    We reserve up front, and grow by hand so the old allocation is
-///    zeroed before it is released.
-/// 2. Dropping it left the bytes in freed memory. `Zeroizing` wipes them.
-/// 3. `InputMode` derives `Debug`, so one stray `tracing::debug!` of the
-///    input state would have written the plaintext to `--log-file`. The
-///    `Debug` impl below redacts.
-#[derive(Clone, Default)]
-pub struct SecretBuf(Zeroizing<String>);
-
-/// Reserved capacity. Comfortably longer than any real password, so the
-/// grow path below is a safety net rather than a routine occurrence.
-const SECRET_BUF_CAPACITY: usize = 512;
-
-impl SecretBuf {
-    pub fn new() -> Self {
-        Self(Zeroizing::new(String::with_capacity(SECRET_BUF_CAPACITY)))
-    }
-
-    pub fn push(&mut self, c: char) {
-        if self.0.len() + c.len_utf8() > self.0.capacity() {
-            // Grow explicitly: `String::push` would copy into a new
-            // allocation and free the old one with the password still in
-            // it. Moving the old buffer into a `Zeroizing` wipes it on
-            // drop instead.
-            let mut bigger =
-                String::with_capacity((self.0.capacity() * 2).max(SECRET_BUF_CAPACITY));
-            bigger.push_str(&self.0);
-            let old = std::mem::replace(&mut *self.0, bigger);
-            drop(Zeroizing::new(old));
-        }
-        self.0.push(c);
-    }
-
-    pub fn pop(&mut self) {
-        self.0.pop();
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Number of characters, for the masked `•` rendering.
-    pub fn char_count(&self) -> usize {
-        self.0.chars().count()
-    }
-
-    /// Take the inner buffer. Still `Zeroizing`, so whatever the caller
-    /// does with it, it is wiped when they drop it.
-    pub fn into_inner(self) -> Zeroizing<String> {
-        self.0
-    }
-}
-
-impl From<&str> for SecretBuf {
-    fn from(s: &str) -> Self {
-        let mut buf = Self::new();
-        for c in s.chars() {
-            buf.push(c);
-        }
-        buf
-    }
-}
-
-/// Comparison against a plain `&str`, for tests and assertions. Not
-/// constant-time; never use it to check a password against a secret.
-impl PartialEq<str> for SecretBuf {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for SecretBuf {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl std::fmt::Debug for SecretBuf {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SecretBuf(<redacted, {} chars>)", self.char_count())
-    }
-}
-
 /// Top-level input mode. The vast majority of the time we're in `Normal`;
 /// when the user opens an override prompt or the overrides menu we route
 /// keys differently.
@@ -358,68 +266,6 @@ pub struct LogStash {
     pub visual: Option<VisualSel>,
     pub search: Option<String>,
     pub search_match_idx: usize,
-}
-
-/// Panes whose rendered cells can be drag-selected and copied. The
-/// selection works on the frame's actual cell grid (captured by
-/// `ui::draw`), so what you see highlighted is byte-for-byte what
-/// lands on the clipboard — wrap, badges, and all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyPane {
-    JobLog,
-    AgentWatches,
-    AgentTail,
-}
-
-/// An in-progress mouse drag selection, in absolute screen coords.
-#[derive(Debug, Clone)]
-pub struct CopySel {
-    pub pane: CopyPane,
-    pub anchor: (u16, u16),
-    pub cursor: (u16, u16),
-    /// Becomes true on the first drag movement; a plain click never
-    /// copies (it keeps its focus/select meaning).
-    pub dragged: bool,
-}
-
-/// Terminal-style linear extraction from a captured cell grid:
-/// first row from the anchor column, last row to the cursor column,
-/// full rows between, trailing whitespace trimmed per row.
-pub fn extract_copy_text(rect: Rect, rows: &[Vec<String>], a: (u16, u16), b: (u16, u16)) -> String {
-    let clamp = |(x, y): (u16, u16)| {
-        (
-            x.clamp(rect.x, rect.x + rect.width.saturating_sub(1)),
-            y.clamp(rect.y, rect.y + rect.height.saturating_sub(1)),
-        )
-    };
-    let (a, b) = (clamp(a), clamp(b));
-    let (start, end) = if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let mut out = Vec::new();
-    for y in start.1..=end.1 {
-        let Some(row) = rows.get((y - rect.y) as usize) else {
-            continue;
-        };
-        let from = if y == start.1 {
-            (start.0 - rect.x) as usize
-        } else {
-            0
-        };
-        let to = if y == end.1 {
-            (end.0 - rect.x) as usize + 1
-        } else {
-            row.len()
-        };
-        let line: String = row
-            .get(from..to.min(row.len()))
-            .unwrap_or_default()
-            .concat();
-        out.push(line.trim_end().to_string());
-    }
-    out.join("\n")
 }
 
 /// Hit-test map for mouse input, rebuilt by `ui::draw` every frame so
@@ -4428,26 +4274,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_copy_text_is_terminal_style() {
-        let rect = Rect {
-            x: 2,
-            y: 1,
-            width: 6,
-            height: 3,
-        };
-        let cell = |s: &str| s.chars().map(|c| c.to_string()).collect::<Vec<_>>();
-        let rows = vec![cell("abcde "), cell("fghij "), cell("klmno ")];
-        // Mid-first-row through mid-last-row: tail of row 1, all of
-        // row 2, head of row 3; trailing whitespace trimmed.
-        let text = extract_copy_text(rect, &rows, (4, 1), (3, 3));
-        assert_eq!(text, "cde\nfghij\nkl");
-        // Reversed drag direction gives the same text.
-        assert_eq!(extract_copy_text(rect, &rows, (3, 3), (4, 1)), text);
-        // Single-row slice, cursor clamped into the rect.
-        assert_eq!(extract_copy_text(rect, &rows, (2, 2), (99, 2)), "fghij");
-    }
-
-    #[test]
     fn copy_drag_yanks_only_after_real_movement() {
         let mut app = App::new(".".into(), sample_nodes());
         let rect = Rect {
@@ -4860,29 +4686,6 @@ mod tests {
             source: PromptSource::Askpass,
         };
         assert!(!format!("{mode:?}").contains("hunter2"));
-    }
-
-    #[test]
-    fn secret_buf_grows_past_its_reserved_capacity() {
-        let mut buf = SecretBuf::new();
-        let long = "x".repeat(SECRET_BUF_CAPACITY * 2 + 7);
-        for c in long.chars() {
-            buf.push(c);
-        }
-        assert_eq!(buf.as_str(), long);
-        assert_eq!(buf.char_count(), long.len());
-    }
-
-    #[test]
-    fn secret_buf_handles_multibyte_input() {
-        let mut buf = SecretBuf::new();
-        for c in "pässwörd±é".chars() {
-            buf.push(c);
-        }
-        assert_eq!(buf.as_str(), "pässwörd±é");
-        assert_eq!(buf.char_count(), 10);
-        buf.pop();
-        assert_eq!(buf.as_str(), "pässwörd±");
     }
 
     /// The askpass server handles one dialog at a time and blocks on the

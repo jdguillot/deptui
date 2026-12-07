@@ -24,9 +24,36 @@ release is tagged `vX.Y.Z`.
   `[agent↑]`.
 - The help popup listed `y` as the agent view's approve key; it is
   Enter (press twice to confirm).
+- **A cancelled deploy no longer reads as a failure.** Only the agent
+  view knew (by searching the message for "cancelled"); the host-list
+  badge, the title notice and `deptui-agent status` said "failed".
+  The agent now reports cancels as a typed field (older agents fall
+  back to the message), and every view reads one shared host verdict.
+- The host-list badge shows a paused host as `[agent‖]` instead of the
+  plain "managed and fine" `[agent]`, and switching agents with `[`/`]`
+  clears the previous agent's badges.
+- `deptui-agent history` labelled any run without a literal failure
+  "ok" — held, ssh-denied, stalled and cancelled runs included. It now
+  says `ATTENTION` for those.
+- `deptui-agent status` shows the failure reason, and its wording
+  matches the TUI's.
+- The approval warning says what the approval does: retry a parked
+  revision, deploy an unadopted host, or move off a hold. It used to
+  claim the last in every case.
+- In the agent view's log, Esc now resets the search match index, h/l
+  no longer move a line-mode selection sideways, and Shift+n goes to
+  the previous match — the main screen's behaviour, now shared code.
 
 ### Changed
 
+- **Internal restructuring, no behaviour change beyond the fixes
+  above:** run outcomes and notify event kinds are enums (same JSON
+  strings, so state files and older agents still parse); the daemon
+  and `deptui-agent check` share one round planner; the agent view
+  moved to `app/agentview.rs` with typed agent verbs; the job-log keys
+  are one handler for both screens; build-plan and drift wording moved
+  into core next to their types; `SecretBuf` and drag-to-copy have
+  their own modules.
 - CI now runs `cargo fmt --check` and `cargo clippy -D warnings`
   alongside build and test, and caches cargo output.
 

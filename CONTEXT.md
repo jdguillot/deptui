@@ -47,3 +47,24 @@ use one vocabulary. Each entry notes the module that owns the concept.
 - **Toggle** (`deploy.rs::TOGGLES`): a user-flippable deploy-rs flag;
   the table is the single source for name, strip label, help text, and
   accessors.
+- **Outcome** (`agentwire.rs::Outcome`): what one agent round did to one
+  host — `ok`, `adopted`, `held`, the three pending kinds (`offline`,
+  `denied`, `stalled`), `failed`, `cancelled`. Serialised as those
+  lowercase strings; unknown strings parse as `Unknown`.
+- **Round plan** (`deptui-agent/state.rs::WatchState::plan_round`): the
+  one eligibility rule for an update round — which hosts run, and a
+  `SkipReason` (paused, already deployed, parked, held) for the rest.
+  Shared by the daemon and the oneshot `check`.
+- **Park**: a host that failed or was cancelled at a revision waits
+  for a new revision or an approval; it is never retried at the same
+  one.
+- **Approval**: the human's standing ok for one round past a hold or a
+  park; consumed by that round's outcome, revocable until then.
+- **Host verdict** (`agentwire.rs::HostVerdict`): an agent host's one
+  headline state, in precedence order (approved, failed, cancelled,
+  denied, stalled, held, offline, paused, deployed, never). Every view
+  — agent rows, host-list badge, title notice, CLI status — reads it
+  and `HostStatus::segments` instead of ranking fields itself.
+- **Agent verb** (`agentclient.rs::Verb`): a typed mutating request to
+  the agent (kick, cancel, pause/resume, approve/revoke); `args()` is
+  the one place that knows the agent's command line.
