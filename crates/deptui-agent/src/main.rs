@@ -398,53 +398,33 @@ fn print_status(s: &wire::AgentStatus) {
             println!("  next poll: {}", fmt_time(t));
         }
         for h in &w.hosts {
-            let mut bits = Vec::new();
-            if h.paused {
-                bits.push("paused".to_string());
-            }
-            if let (Some(rev), Some(t)) = (&h.deployed_rev, h.deployed_time) {
-                bits.push(format!("deployed {} at {}", short(rev), fmt_time(t)));
-            }
-            if let (Some(rev), Some(t)) = (&h.failed_rev, h.failed_time) {
-                bits.push(format!("FAILED {} at {}", short(rev), fmt_time(t)));
-            }
-            if let (Some(rev), Some(t)) = (&h.held_rev, h.held_time) {
-                bits.push(format!(
-                    "HELD since {} — target differs from {}; `deptui-agent approve` \
-                     takes the next round",
-                    fmt_time(t),
-                    short(rev)
-                ));
-            }
-            if h.approved {
-                bits.push("approved for the next update round".to_string());
-            }
-            if let (Some(rev), Some(t)) = (&h.offline_rev, h.offline_time) {
-                // One segment: the state, what is waiting, and ssh's
-                // reason — listing "unreachable: …" separately made
-                // one probe read as two problems.
-                let what = match h.pending_kind() {
-                    Some(wire::OfflineKind::Denied) => "SSH DENIED (host is up)",
-                    Some(wire::OfflineKind::Stalled) => "SSH UNRESPONSIVE (port open)",
-                    _ => "OFFLINE",
-                };
-                let why = h
-                    .unreachable
-                    .as_deref()
-                    .map(|u| format!(" — {u}"))
-                    .unwrap_or_default();
-                bits.push(format!(
-                    "{what} since {} — {} pending{why}",
-                    fmt_time(t),
-                    short(rev)
-                ));
-            } else if let Some(u) = &h.unreachable {
-                bits.push(format!("unreachable: {u}"));
-            }
-            if bits.is_empty() {
-                bits.push("never deployed".to_string());
-            }
-            println!("  {}: {}", h.name, bits.join("; "));
+            // The wording is the TUI's (one source in agentwire); the
+            // CLI prints absolute times and spells out the command.
+            let bits: Vec<String> = h
+                .segments(&|t| format!("at {}", fmt_time(t)))
+                .into_iter()
+                .map(|seg| {
+                    let mut text = seg.text;
+                    if let Some(d) = seg.detail {
+                        text = format!("{text} — {d}");
+                    }
+                    match seg.action {
+                        Some(wire::Action::Approve) => {
+                            text.push_str(&format!(" (`deptui-agent approve {}`)", h.name))
+                        }
+                        Some(wire::Action::Revoke) => text
+                            .push_str(&format!(" (`deptui-agent approve {} --revoke`)", h.name)),
+                        None => {}
+                    }
+                    text
+                })
+                .collect();
+            println!(
+                "  {} {}: {}",
+                h.verdict().glyph(),
+                h.name,
+                bits.join("; ")
+            );
         }
     }
 }

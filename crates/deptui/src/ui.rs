@@ -31,7 +31,7 @@ use crate::app::{
 use crate::deploy::{Mode, ProfileSel, TOGGLES};
 use crate::host::{LogKind, PkgChange, Reachability, UpdateState};
 use crate::theme;
-use deptui_core::agentwire::OfflineKind;
+use deptui_core::agentwire::{short_rev, Action, HostVerdict, Tone};
 
 pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 
@@ -355,8 +355,12 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
             "[x to cancel]",
             Style::default().fg(theme::MUTED),
         ));
-    } else if app.agent_managed.values().any(|m| m.failed) {
-        let n = app.agent_managed.values().filter(|m| m.failed).count();
+    } else if app.agent_managed.values().any(|v| *v == HostVerdict::Failed) {
+        let n = app
+            .agent_managed
+            .values()
+            .filter(|v| **v == HostVerdict::Failed)
+            .count();
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
             format!("agent: {n} host deploy(s) failed — press a"),
@@ -576,27 +580,12 @@ fn draw_host_list(frame: &mut Frame, area: Rect, app: &App) {
                 ));
             }
             // Agent badge. Glyph-first (house rule): the suffix inside
-            // the bracket carries the state, colour only reinforces —
-            // `!` failed, `⊘` ssh denied (host up, agent locked out),
-            // `⊗` ssh unresponsive (port open, no handshake), `≠` held,
-            // `~` offline-pending, `↑` approved for the next round
-            // (outranks the parks it unlocks, as in the agent view),
-            // bare = managed and fine.
-            if let Some(m) = app.agent_managed.get(&node.name) {
-                let (label, color) = if m.approved {
-                    (" [agent↑]", theme::ACCENT)
-                } else if m.failed {
-                    (" [agent!]", theme::ERROR)
-                } else if m.denied {
-                    (" [agent⊘]", theme::ERROR)
-                } else if m.stalled {
-                    (" [agent⊗]", theme::WARNING)
-                } else if m.held {
-                    (" [agent≠]", theme::WARNING)
-                } else if m.offline {
-                    (" [agent~]", theme::WARNING)
-                } else {
-                    (" [agent]", theme::ACCENT)
+            // the bracket is the verdict's glyph, colour only
+            // reinforces; bare = managed and fine.
+            if let Some(v) = app.agent_managed.get(&node.name) {
+                let (label, color) = match v {
+                    HostVerdict::Deployed | HostVerdict::Never => (" [agent]".to_string(), theme::ACCENT),
+                    v => (format!(" [agent{}]", v.glyph()), tone_style(v.tone()).fg.unwrap_or(theme::ACCENT)),
                 };
                 row.push(Span::styled(
                     label,
@@ -3309,8 +3298,15 @@ fn format_unix_ago(t: u64) -> String {
     format_time_ago(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))
 }
 
-fn short_rev(rev: &str) -> &str {
-    &rev[..rev.len().min(10)]
+/// The theme colour for an agent state tone.
+fn tone_style(tone: Tone) -> Style {
+    Style::default().fg(match tone {
+        Tone::Success => theme::SUCCESS,
+        Tone::Error => theme::ERROR,
+        Tone::Warning => theme::WARNING,
+        Tone::Accent => theme::ACCENT,
+        Tone::Muted => theme::MUTED,
+    })
 }
 
 /// The full-screen agent view: connection header, watch/host listing
@@ -3400,7 +3396,7 @@ fn draw_agent_screen(frame: &mut Frame, area: Rect, app: &mut App) {
     let hint_rows = layout_agent_hints(&agent_hints(app), inner_w);
     let mut op_own_row = false;
     let footer_rows = if let Some((watch, host)) = &app.agent.pending_approve {
-        let warn = approve_warning_line(watch, host);
+        let warn = approve_warning_line(app, watch, host);
         let text: String = warn.spans.iter().map(|s| s.content.as_ref()).collect();
         wrapped_rows(&text, inner_w.saturating_sub(4))
     } else {
@@ -3516,7 +3512,7 @@ fn draw_agent_screen(frame: &mut Frame, area: Rect, app: &mut App) {
         // The approval warning owns the footer until confirmed or
         // dismissed — this is the moment the user accepts moving the
         // host off its out-of-band generation.
-        let warn = approve_warning_line(watch, host);
+        let warn = approve_warning_line(app, watch, host);
         let foot_block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme::WARNING));
@@ -3558,7 +3554,30 @@ fn draw_agent_screen(frame: &mut Frame, area: Rect, app: &mut App) {
 
 /// The two-step approval confirmation. One builder for both the
 /// pre-split height measurement and the render, so they can't drift.
-fn approve_warning_line(watch: &str, host: &str) -> Line<'static> {
+fn approve_warning_line(app: &App, watch: &str, host: &str) -> Line<'static> {
+    // Say what *this* approval does: only a hold has an out-of-band
+    // generation to move off; a park retries, an unadopted host skips
+    // the adoption probe.
+    let verdict = app
+        .agent
+        .status
+        .as_ref()
+        .and_then(|s| s.watches.iter().find(|w| w.name == watch))
+        .and_then(|w| w.hosts.iter().find(|h| h.name == host))
+        .map(|h| h.verdict());
+    let what = match verdict {
+        Some(HostVerdict::Failed | HostVerdict::Cancelled) => format!(
+            " next round retries {host} ({watch}) at the revision it is parked on. "
+        ),
+        Some(HostVerdict::Never) => format!(
+            " next round deploys {host} ({watch}) without adopting first — whatever it \
+             runs now is replaced. "
+        ),
+        _ => format!(
+            " next round moves {host} ({watch}) off its current generation — the \
+             one made outside the watched repo. "
+        ),
+    };
     Line::from(vec![
         Span::styled(
             " ⚠ approve ",
@@ -3567,13 +3586,7 @@ fn approve_warning_line(watch: &str, host: &str) -> Line<'static> {
                 .bg(theme::WARNING)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(
-                " next round moves {host} ({watch}) off its current generation — the \
-                 one made outside the watched repo. "
-            ),
-            Style::default().fg(theme::WARNING),
-        ),
+        Span::styled(what, Style::default().fg(theme::WARNING)),
         Span::styled(
             "Enter",
             Style::default().fg(theme::KEY).add_modifier(Modifier::BOLD),
@@ -3801,207 +3814,44 @@ fn draw_agent_watches(frame: &mut Frame, area: Rect, app: &App) {
                 let is_sel = app.agent.sel == row_idx;
                 row_idx += 1;
 
-                // Glyph carries the state (colour reinforces).
-                // The standing approval outranks the parked states it
-                // unlocks — approving a cancelled host otherwise left
-                // `!` in place with no sign the approval registered.
-                // Not gated on `deployed_rev`: a drift-guard hold is on
-                // a host the agent *has* deployed, and the agent clears
-                // `approved` on the success that consumes it anyway.
-                let kind = h.pending_kind();
-                let denied = kind == Some(OfflineKind::Denied);
-                let stalled = kind == Some(OfflineKind::Stalled);
-                let (glyph, style) = if h.approved {
-                    ("↑", Style::default().fg(theme::ACCENT))
-                } else if h.failed_rev.is_some() {
-                    ("!", Style::default().fg(theme::ERROR))
-                } else if denied {
-                    // Up but locked out: a call to action, not a sleep.
-                    ("⊘", Style::default().fg(theme::ERROR))
-                } else if stalled {
-                    // Port answers, sshd doesn't: also for the human.
-                    ("⊗", Style::default().fg(theme::WARNING))
-                } else if h.held_rev.is_some() {
-                    ("≠", Style::default().fg(theme::WARNING))
-                } else if h.offline_rev.is_some() {
-                    ("~", Style::default().fg(theme::WARNING))
-                } else if h.paused {
-                    ("‖", Style::default().fg(theme::MUTED))
-                } else if h.deployed_rev.is_some() {
-                    ("✓", Style::default().fg(theme::SUCCESS))
-                } else {
-                    ("·", Style::default().fg(theme::MUTED))
-                };
-                // Semantic colour per state segment, matching the main
-                // screen's vocabulary (SUCCESS/ERROR/WARNING/MUTED) —
-                // one muted blob made every state look equally boring.
+                // Verdict and wording come from agentwire, shared with
+                // the main-list badge and the CLI; this only paints.
+                let verdict = h.verdict();
+                let (glyph, style) = (verdict.glyph(), tone_style(verdict.tone()));
                 let mut state: Vec<Span> = Vec::new();
-                let seg = |text: String, style: Style, state: &mut Vec<Span<'static>>| {
+                for seg in h.segments(&format_unix_ago) {
                     if !state.is_empty() {
-                        state.push(Span::styled(
-                            "; ".to_string(),
-                            Style::default().fg(theme::MUTED),
-                        ));
+                        state.push(Span::styled("; ", Style::default().fg(theme::MUTED)));
                     }
-                    state.push(Span::styled(text, style));
-                };
-                if h.paused {
-                    seg(
-                        "paused".into(),
-                        Style::default().fg(theme::MUTED),
-                        &mut state,
-                    );
-                }
-                if let (Some(rev), Some(t)) = (&h.deployed_rev, h.deployed_time) {
-                    seg(
-                        format!("deployed {} {}", short_rev(rev), format_unix_ago(t)),
-                        Style::default().fg(theme::SUCCESS),
-                        &mut state,
-                    );
-                }
-                if let Some(rev) = &h.failed_rev {
-                    // "FAILED" is the wrong volume for a deploy the
-                    // user cancelled themselves — and even a real
-                    // failure reads better with its reason attached.
-                    let msg = h.failed_message.as_deref().unwrap_or("");
-                    if msg.contains("cancelled") {
-                        seg(
-                            format!("cancelled {}", short_rev(rev)),
-                            Style::default().fg(theme::WARNING),
-                            &mut state,
-                        );
-                    } else {
+                    let mut text = seg.text;
+                    if let Some(d) = &seg.detail {
                         // Head *and* tail: an anyhow chain puts the
                         // step first and the root cause last, and a
                         // head-only cut lost exactly the part that
                         // says what to fix.
-                        let short_msg = elide_middle(msg.lines().next().unwrap_or(""), 48, 72);
-                        let text = if short_msg.is_empty() {
-                            format!("failed {}", short_rev(rev))
-                        } else {
-                            format!("failed {} — {short_msg}", short_rev(rev))
-                        };
-                        seg(
-                            text,
-                            Style::default()
-                                .fg(theme::ERROR)
-                                .add_modifier(Modifier::BOLD),
-                            &mut state,
-                        );
+                        text = format!("{text} — {}", elide_middle(d, 48, 72));
                     }
-                }
-                // An approved hold is no longer a call to action: the
-                // segment turns into the approval itself (same accent
-                // and wording as the `↑` glyph and the agent's reply),
-                // instead of a WARNING "Enter approves" that made the
-                // keypress look like it did nothing.
-                if let Some(rev) = &h.held_rev {
-                    if h.approved {
-                        seg(
-                            format!(
-                                "approved {} — takes the next update round; Enter revokes",
-                                short_rev(rev)
-                            ),
-                            Style::default()
-                                .fg(theme::ACCENT)
-                                .add_modifier(Modifier::BOLD),
-                            &mut state,
-                        );
-                    } else {
-                        seg(
-                            format!(
-                                "HELD {} — target differs from repo; Enter approves",
-                                short_rev(rev)
-                            ),
-                            Style::default()
-                                .fg(theme::WARNING)
-                                .add_modifier(Modifier::BOLD),
-                            &mut state,
-                        );
+                    match seg.action {
+                        Some(Action::Approve) => text.push_str("; Enter approves"),
+                        Some(Action::Revoke) => text.push_str("; Enter revokes"),
+                        None => {}
                     }
-                }
-                if let (Some(rev), Some(t)) = (&h.offline_rev, h.offline_time) {
-                    // One segment per probe: state, what is waiting,
-                    // then ssh's reason. A separate "unreachable: …"
-                    // made one miss read as two problems.
-                    let why = h
-                        .unreachable
-                        .as_deref()
-                        .map(|u| format!(" — {u}"))
-                        .unwrap_or_default();
-                    if denied {
-                        seg(
-                            format!(
-                                "ssh denied {} — {} pending{why}",
-                                format_unix_ago(t),
-                                short_rev(rev)
-                            ),
-                            Style::default()
-                                .fg(theme::ERROR)
-                                .add_modifier(Modifier::BOLD),
-                            &mut state,
-                        );
-                    } else if stalled {
-                        seg(
-                            format!(
-                                "ssh unresponsive {} — {} pending{why}",
-                                format_unix_ago(t),
-                                short_rev(rev)
-                            ),
-                            Style::default()
-                                .fg(theme::WARNING)
-                                .add_modifier(Modifier::BOLD),
-                            &mut state,
-                        );
-                    } else {
-                        seg(
-                            format!(
-                                "offline {} — {} pending{why}",
-                                format_unix_ago(t),
-                                short_rev(rev)
-                            ),
-                            Style::default().fg(theme::WARNING),
-                            &mut state,
-                        );
+                    let mut st = tone_style(seg.tone);
+                    if seg.strong {
+                        st = st.add_modifier(Modifier::BOLD);
                     }
-                } else if let Some(u) = &h.unreachable {
-                    seg(
-                        format!("unreachable: {u}"),
-                        Style::default().fg(theme::ERROR),
-                        &mut state,
-                    );
-                }
-                // Text, not just the glyph: colour is never the only
-                // signal, and neither is a single symbol.
-                // An approval with no hold to fold into (unadopted, or
-                // unlocking a failed/cancelled park) gets its own segment.
-                if h.approved && h.held_rev.is_none() {
-                    seg(
-                        "approved — takes the next update round; Enter revokes".into(),
-                        Style::default()
-                            .fg(theme::ACCENT)
-                            .add_modifier(Modifier::BOLD),
-                        &mut state,
-                    );
-                }
-                if state.is_empty() {
-                    seg(
-                        "never deployed".into(),
-                        Style::default().fg(theme::MUTED),
-                        &mut state,
-                    );
+                    state.push(Span::styled(text, st));
                 }
                 // Only a *sleeping* host is context rather than a call
                 // to action; a lockout or a hung sshd keeps full colour.
-                let offline = kind == Some(OfflineKind::Down);
+                let offline = verdict.is_quiet();
                 let name_style = if is_sel {
                     Style::default()
                         .fg(theme::ON_ACCENT)
                         .bg(theme::ACCENT)
                         .add_modifier(Modifier::BOLD)
                 } else if offline {
-                    // A sleeping host is context, not a call to action —
-                    // grey the whole row down.
+                    // Grey the whole row down.
                     Style::default().fg(theme::MUTED)
                 } else {
                     Style::default()

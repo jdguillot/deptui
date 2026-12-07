@@ -399,6 +399,7 @@ fn agent_status() -> deptui_core::agentwire::AgentStatus {
                     held_rev: None,
                     held_time: None,
                     approved: false,
+                    failed_cancelled: None,
                 },
                 HostStatus {
                     name: "beta".into(),
@@ -416,6 +417,7 @@ fn agent_status() -> deptui_core::agentwire::AgentStatus {
                     held_rev: None,
                     held_time: None,
                     approved: false,
+                    failed_cancelled: None,
                 },
             ],
         }],
@@ -494,6 +496,7 @@ fn agent_view_tells_locked_out_from_offline() {
             held_rev: None,
             held_time: None,
             approved: false,
+            failed_cancelled: None,
         },
         HostStatus {
             name: "lockedout".into(),
@@ -513,6 +516,7 @@ fn agent_view_tells_locked_out_from_offline() {
             held_rev: None,
             held_time: None,
             approved: false,
+            failed_cancelled: None,
         },
         HostStatus {
             name: "hung".into(),
@@ -530,6 +534,7 @@ fn agent_view_tells_locked_out_from_offline() {
             held_rev: None,
             held_time: None,
             approved: false,
+            failed_cancelled: None,
         },
     ];
     app.agent.status = Some(status);
@@ -630,6 +635,19 @@ fn agent_approval_warning_survives_narrow_windows() {
     assert!(out.contains("cancels"), "Esc hint clipped: {out}");
 }
 
+/// The warning names what this approval does: beta is parked after a
+/// failure, so there is no out-of-band generation to move off.
+#[test]
+fn agent_approval_warning_matches_the_host_state() {
+    let mut app = app_with_agent();
+    app.agent.open = true;
+    app.agent.status = Some(agent_status());
+    app.agent.pending_approve = Some(("infra".into(), "beta".into()));
+    let out = render(&mut app, 160, 40);
+    assert!(out.contains("retries beta"), "park wording missing: {out}");
+    assert!(!out.contains("off its current generation"), "{out}");
+}
+
 /// An approved host must *look* approved even while a failed/cancelled
 /// stamp is present — the `!` glyph outranking `↑` made approving a
 /// cancelled host look like a dead key.
@@ -711,64 +729,45 @@ fn agent_view_survives_empty_status_and_errors() {
 /// offline-pending), colour only reinforces.
 #[test]
 fn managed_hosts_get_agent_badges_and_title_notice() {
-    use deptui::app::AgentManaged;
+    use deptui_core::agentwire::HostVerdict;
     let mut app = app_with_agent();
-    app.agent_managed.insert(
-        "alpha".into(),
-        AgentManaged {
-            failed: false,
-            offline: true,
-            denied: false,
-            stalled: false,
-            held: false,
-            approved: false,
-        },
-    );
-    app.agent_managed.insert(
-        "beta".into(),
-        AgentManaged {
-            failed: true,
-            offline: false,
-            denied: false,
-            stalled: false,
-            held: false,
-            approved: false,
-        },
-    );
+    app.agent_managed.insert("alpha".into(), HostVerdict::Offline);
+    app.agent_managed.insert("beta".into(), HostVerdict::Failed);
     let out = render(&mut app, 120, 40);
     assert!(out.contains("[agent~]"), "offline badge missing: {out}");
     assert!(out.contains("[agent!]"), "failed badge missing: {out}");
-    // Pending because the host refuses us: its own glyph, not `~`.
-    app.agent_managed.get_mut("alpha").unwrap().denied = true;
-    let out = render(&mut app, 120, 40);
-    assert!(out.contains("[agent⊘]"), "locked-out badge missing: {out}");
-    assert!(!out.contains("[agent~]"), "lockout drawn as asleep: {out}");
-    app.agent_managed.get_mut("alpha").unwrap().denied = false;
-    app.agent_managed.get_mut("alpha").unwrap().stalled = true;
-    let out = render(&mut app, 120, 40);
-    assert!(out.contains("[agent⊗]"), "hung badge missing: {out}");
-    app.agent_managed.get_mut("alpha").unwrap().stalled = false;
-    // An approval outranks the park it unlocks, as in the agent view.
-    app.agent_managed.get_mut("beta").unwrap().approved = true;
-    let out = render(&mut app, 120, 40);
-    assert!(out.contains("[agent↑]"), "approved badge missing: {out}");
-    assert!(!out.contains("[agent!]"), "approval hidden by park: {out}");
-    app.agent_managed.get_mut("beta").unwrap().approved = false;
-    let out = render(&mut app, 120, 40);
     assert!(
         out.contains("agent: 1 host deploy(s) failed"),
         "title notice missing: {out}"
     );
+    for (v, badge) in [
+        // Pending because the host refuses us: its own glyph, not `~`.
+        (HostVerdict::Denied, "[agent⊘]"),
+        (HostVerdict::Stalled, "[agent⊗]"),
+        (HostVerdict::Held, "[agent≠]"),
+        // A paused host used to read as plain "managed and fine".
+        (HostVerdict::Paused, "[agent‖]"),
+        (HostVerdict::Approved, "[agent↑]"),
+        (HostVerdict::Deployed, "[agent]"),
+    ] {
+        app.agent_managed.insert("alpha".into(), v);
+        let out = render(&mut app, 120, 40);
+        assert!(out.contains(badge), "{v:?} badge missing: {out}");
+        assert!(!out.contains("[agent~]"), "{v:?} drawn as asleep: {out}");
+    }
+    // A user's own cancel is not a failure in the title notice.
+    app.agent_managed.insert("beta".into(), HostVerdict::Cancelled);
+    let out = render(&mut app, 120, 40);
+    assert!(!out.contains("deploy(s) failed"), "cancel counted as failure: {out}");
 }
 
 /// Q28(b): the confirm popup warns when the agent manages a host in
 /// the batch and offers the one-key pause.
 #[test]
 fn confirm_popup_warns_about_agent_managed_hosts() {
-    use deptui::app::AgentManaged;
     let mut app = app_with_agent();
     app.agent_managed
-        .insert("alpha".into(), AgentManaged::default());
+        .insert("alpha".into(), deptui_core::agentwire::HostVerdict::Deployed);
     app.input = InputMode::ConfirmDeploy {
         hosts: vec!["alpha".into()],
         mode: Mode::Switch,

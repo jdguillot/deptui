@@ -38,7 +38,7 @@ use crate::settings::Settings;
 use crate::ssh::SshOverride;
 use crate::ui::{self, Tui};
 use deptui_core::agentwire;
-use deptui_core::agentwire::OfflineKind;
+use deptui_core::agentwire::HostVerdict;
 
 /// Focusable regions of the UI. Each one has its own keyboard
 /// affordance when focused: Hosts moves the selection, Toggles lets
@@ -459,23 +459,6 @@ impl AgentUi {
     }
 }
 
-/// What the host list needs to know about a host the agent manages.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AgentManaged {
-    pub failed: bool,
-    pub offline: bool,
-    /// Pending like `offline`, but the host is up and refusing the
-    /// agent's ssh — a lockout for the human, not a sleeping host.
-    pub denied: bool,
-    /// Pending like `offline`, but port 22 answers and the ssh
-    /// handshake never completes — a hung sshd, also for the human.
-    pub stalled: bool,
-    /// First-encounter hold: awaiting adoption.
-    pub held: bool,
-    /// The human ok'd the next update round (pending, not yet consumed).
-    pub approved: bool,
-}
-
 /// Panes whose rendered cells can be drag-selected and copied. The
 /// selection works on the frame's actual cell grid (captured by
 /// `ui::draw`), so what you see highlighted is byte-for-byte what
@@ -766,7 +749,7 @@ pub struct App {
     pub agent: AgentUi,
     /// Node name → what the agent last reported about it. Drives the
     /// host-list badge and the info-row failure notice.
-    pub agent_managed: HashMap<String, AgentManaged>,
+    pub agent_managed: HashMap<String, HostVerdict>,
     /// True once we receive a quit request.
     should_quit: bool,
 }
@@ -3096,18 +3079,17 @@ resolve the paths so they can be seeded",
                 self.agent.loading = false;
                 match result {
                     Ok(status) => {
-                        // Ambient managed-host map for badges + notice.
+                        // Ambient managed-host map for badges + notice:
+                        // one verdict per host, the most urgent across
+                        // watches (`HostVerdict` orders by precedence).
                         self.agent_managed.clear();
                         for w in &status.watches {
                             for h in &w.hosts {
-                                let entry = self.agent_managed.entry(h.name.clone()).or_default();
-                                entry.failed |= h.failed_rev.is_some();
-                                entry.offline |= h.offline_rev.is_some();
-                                let kind = h.pending_kind();
-                                entry.denied |= kind == Some(OfflineKind::Denied);
-                                entry.stalled |= kind == Some(OfflineKind::Stalled);
-                                entry.held |= h.held_rev.is_some();
-                                entry.approved |= h.approved;
+                                let v = h.verdict();
+                                self.agent_managed
+                                    .entry(h.name.clone())
+                                    .and_modify(|cur| *cur = (*cur).min(v))
+                                    .or_insert(v);
                             }
                         }
                         self.agent.status = Some(status);
@@ -3950,6 +3932,8 @@ resolve the paths so they can be seeded",
                     };
                     self.agent.status = None;
                     self.agent.error = None;
+                    // The badges described the agent we just left.
+                    self.agent_managed.clear();
                     self.agent.sel = 0;
                     self.agent_log_mut().clear();
                     self.agent.backfilled = false;
@@ -5383,6 +5367,7 @@ mod tests {
                         held_rev: None,
                         held_time: None,
                         approved: false,
+                        failed_cancelled: None,
                     },
                     agentwire::HostStatus {
                         name: "b".into(),
@@ -5400,6 +5385,7 @@ mod tests {
                         held_rev: None,
                         held_time: None,
                         approved: false,
+                        failed_cancelled: None,
                     },
                 ],
             }],
@@ -5665,6 +5651,7 @@ mod tests {
                     held_rev: None,
                     held_time: None,
                     approved: false,
+                    failed_cancelled: None,
                 }],
             }],
         });
@@ -5785,6 +5772,7 @@ mod tests {
                     held_rev: None,
                     held_time: None,
                     approved: false,
+                    failed_cancelled: None,
                 }],
             }],
         });

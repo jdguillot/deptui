@@ -257,6 +257,7 @@ impl HostState {
                     rev: rev.to_string(),
                     time,
                     message: hr.message.clone().unwrap_or_default(),
+                    cancelled: Some(false),
                 });
                 self.offline = None;
                 // The approval bought this round; a standing ok
@@ -283,6 +284,7 @@ impl HostState {
                     rev: rev.to_string(),
                     time,
                     message: hr.message.clone().unwrap_or_else(|| "cancelled".into()),
+                    cancelled: Some(true),
                 });
                 self.offline = None;
                 self.approved = false;
@@ -298,6 +300,10 @@ pub struct FailStamp {
     pub rev: String,
     pub time: u64,
     pub message: String,
+    /// The park was the user's cancel. `None` in state files written
+    /// before 0.20; the TUI falls back to the message for those.
+    #[serde(default)]
+    pub cancelled: Option<bool>,
 }
 
 /// One deploy run of a watch (one detected update, all its hosts).
@@ -460,7 +466,7 @@ mod tests {
             (HostState { deployed: stamp("r1"), ..Default::default() }, SkipReason::AlreadyDeployed),
             (
                 HostState {
-                    failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "boom".into() }),
+                    failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "boom".into(), cancelled: None }),
                     ..Default::default()
                 },
                 SkipReason::Parked,
@@ -487,7 +493,7 @@ mod tests {
     fn plan_round_new_revision_re_probes_park_and_hold() {
         let hs = HostState {
             held: stamp("r1"),
-            failed: Some(FailStamp { rev: "r1".into(), time: 1, message: String::new() }),
+            failed: Some(FailStamp { rev: "r1".into(), time: 1, message: String::new(), cancelled: None }),
             ..Default::default()
         };
         let plan = plan_one(hs, "r2");
@@ -502,7 +508,7 @@ mod tests {
             HostState { held: stamp("r1"), ..Default::default() },
             HostState {
                 deployed: stamp("r0"),
-                failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "cancelled".into() }),
+                failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "cancelled".into(), cancelled: None }),
                 deployed_toplevels: toplevels.clone(),
                 ..Default::default()
             },
@@ -611,6 +617,7 @@ mod tests {
                     rev: "aaaa".into(),
                     time: 1,
                     message: "boom".into(),
+                    cancelled: None,
                 }),
                 offline: Some(OfflineStamp {
                     rev: "bbbb".into(),

@@ -533,6 +533,7 @@ impl Daemon {
                             held_rev: hs.held.as_ref().map(|s| s.rev.clone()),
                             held_time: hs.held.as_ref().map(|s| s.time),
                             approved: hs.approved,
+                            failed_cancelled: hs.failed.as_ref().and_then(|s| s.cancelled),
                         }
                     })
                     .collect();
