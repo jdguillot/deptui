@@ -49,6 +49,70 @@ pub struct WatchState {
     pub history: VecDeque<RunRecord>,
 }
 
+/// Why a configured host sits out a round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Paused,
+    /// Already running this revision.
+    AlreadyDeployed,
+    /// Failed or cancelled at this revision, and not approved.
+    Parked,
+    /// Held at this revision, and not approved.
+    Held,
+}
+
+impl SkipReason {
+    /// The "needs no deploys — host: why" text a kick reports.
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Paused => "paused",
+            Self::AlreadyDeployed => "already deployed",
+            Self::Parked => "parked at this revision (approve, or push a new commit)",
+            Self::Held => "held (approve to let the next round deploy)",
+        }
+    }
+}
+
+/// Who a round deploys and why the rest sit it out.
+#[derive(Debug, Default)]
+pub struct RoundPlan {
+    pub run: Vec<crate::runner::PlanHost>,
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+impl WatchState {
+    /// The one eligibility rule for a round at `rev`, shared by the
+    /// daemon and the oneshot `check`. Watch- and agent-level pause are
+    /// the caller's gate; this decides per host.
+    pub fn plan_round<'a>(
+        &self,
+        hosts: impl IntoIterator<Item = &'a String>,
+        rev: &str,
+    ) -> RoundPlan {
+        let mut plan = RoundPlan::default();
+        for name in hosts {
+            let default = HostState::default();
+            let hs = self.hosts.get(name).unwrap_or(&default);
+            match hs.round_entry(name, rev) {
+                Ok(p) => plan.run.push(p),
+                Err(why) => plan.skipped.push((name.clone(), why)),
+            }
+        }
+        plan
+    }
+
+    /// Fold a finished run's per-host outcomes into standing state.
+    pub fn record_round(&mut self, record: &RunRecord) {
+        let time = record.finished.unwrap_or_else(now_unix);
+        for hr in &record.hosts {
+            self.hosts
+                .entry(hr.host.clone())
+                .or_default()
+                .apply_outcome(hr, &record.rev, time);
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct HostState {
     #[serde(default)]
@@ -120,6 +184,48 @@ pub struct OfflineStamp {
 }
 
 impl HostState {
+    /// This host's part in a round at `rev`: what to run, or why not.
+    fn round_entry(&self, name: &str, rev: &str) -> Result<crate::runner::PlanHost, SkipReason> {
+        let at = |s: Option<&str>| s == Some(rev);
+        if self.paused {
+            return Err(SkipReason::Paused);
+        }
+        if at(self.deployed.as_ref().map(|s| s.rev.as_str())) {
+            return Err(SkipReason::AlreadyDeployed);
+        }
+        // No same-commit retry: a host that failed (or was cancelled)
+        // at this revision waits for a new one — unless the human
+        // approved, which buys exactly one more round (consumed by
+        // that round's outcome, so a persistent failure can't
+        // retry-storm). Without this, a host cancelled at the tip
+        // revision was stuck: approve did nothing.
+        if !self.approved && at(self.failed.as_ref().map(|s| s.rev.as_str())) {
+            return Err(SkipReason::Parked);
+        }
+        // Held at this revision: a *new* revision re-probes (the host
+        // may have caught up), the same one waits for the approval.
+        if !self.approved && at(self.held.as_ref().map(|s| s.rev.as_str())) {
+            return Err(SkipReason::Held);
+        }
+        Ok(crate::runner::PlanHost {
+            name: name.to_string(),
+            // Unadopted = never successfully deployed by this agent. A
+            // past failure or cancel does NOT count as adoption —
+            // losing hold protection over a cancelled rollback attempt
+            // would be exactly backwards. An approval turns the
+            // probe-and-hold into a real deploy.
+            adopt: !self.approved && self.deployed.is_none(),
+            // Approval bypasses the drift guard the same way it
+            // bypasses the holds: empty baseline = guard off for the
+            // one round the approval buys.
+            recorded_toplevels: if self.approved {
+                Default::default()
+            } else {
+                self.deployed_toplevels.clone()
+            },
+        })
+    }
+
     /// Fold one run outcome into the host's standing state. The single
     /// place the daemon and the oneshot `check` agree on what a
     /// success clears, what a failure parks, and what a pending round
@@ -335,6 +441,113 @@ mod tests {
             target: Some("root@web.lan".into()),
             toplevels: Default::default(),
         }
+    }
+
+    fn stamp(rev: &str) -> Option<Stamp> {
+        Some(Stamp { rev: rev.into(), time: 1 })
+    }
+
+    fn plan_one(hs: HostState, rev: &str) -> RoundPlan {
+        let mut ws = WatchState::default();
+        ws.hosts.insert("web".into(), hs);
+        ws.plan_round([&"web".to_string()], rev)
+    }
+
+    #[test]
+    fn plan_round_skips_with_a_reason() {
+        let cases = [
+            (HostState { paused: true, ..Default::default() }, SkipReason::Paused),
+            (HostState { deployed: stamp("r1"), ..Default::default() }, SkipReason::AlreadyDeployed),
+            (
+                HostState {
+                    failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "boom".into() }),
+                    ..Default::default()
+                },
+                SkipReason::Parked,
+            ),
+            (HostState { held: stamp("r1"), ..Default::default() }, SkipReason::Held),
+        ];
+        for (hs, why) in cases {
+            let plan = plan_one(hs, "r1");
+            assert!(plan.run.is_empty());
+            assert_eq!(plan.skipped, vec![("web".to_string(), why)]);
+        }
+    }
+
+    #[test]
+    fn plan_round_unknown_host_adopts() {
+        let ws = WatchState::default();
+        let plan = ws.plan_round([&"new".to_string()], "r1");
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.run.len(), 1);
+        assert!(plan.run[0].adopt, "never deployed by us: must adopt");
+    }
+
+    #[test]
+    fn plan_round_new_revision_re_probes_park_and_hold() {
+        let hs = HostState {
+            held: stamp("r1"),
+            failed: Some(FailStamp { rev: "r1".into(), time: 1, message: String::new() }),
+            ..Default::default()
+        };
+        let plan = plan_one(hs, "r2");
+        assert_eq!(plan.run.len(), 1);
+    }
+
+    #[test]
+    fn approval_buys_one_round_past_park_and_hold_and_disarms_guard() {
+        let mut toplevels = BTreeMap::new();
+        toplevels.insert("system".into(), "/nix/store/x".into());
+        for hs in [
+            HostState { held: stamp("r1"), ..Default::default() },
+            HostState {
+                deployed: stamp("r0"),
+                failed: Some(FailStamp { rev: "r1".into(), time: 1, message: "cancelled".into() }),
+                deployed_toplevels: toplevels.clone(),
+                ..Default::default()
+            },
+        ] {
+            let plan = plan_one(HostState { approved: true, ..hs }, "r1");
+            assert_eq!(plan.run.len(), 1, "approval must let the host run");
+            let p = &plan.run[0];
+            assert!(!p.adopt, "approval turns adopt into a real deploy");
+            assert!(p.recorded_toplevels.is_empty(), "approval disarms the drift guard");
+        }
+    }
+
+    #[test]
+    fn deployed_host_keeps_its_drift_baseline() {
+        let mut toplevels = BTreeMap::new();
+        toplevels.insert("system".into(), "/nix/store/x".into());
+        let hs = HostState {
+            deployed: stamp("r0"),
+            deployed_toplevels: toplevels.clone(),
+            ..Default::default()
+        };
+        let plan = plan_one(hs, "r1");
+        assert!(!plan.run[0].adopt);
+        assert_eq!(plan.run[0].recorded_toplevels, toplevels);
+    }
+
+    #[test]
+    fn record_round_folds_every_host() {
+        let mut ws = WatchState::default();
+        let record = RunRecord {
+            id: 1,
+            rev: "r1".into(),
+            trigger: "kick".into(),
+            started: 1,
+            finished: Some(5),
+            hosts: vec![run(Outcome::Ok, None), {
+                let mut r = run(Outcome::Held, None);
+                r.host = "db".into();
+                r
+            }],
+            log: vec![],
+        };
+        ws.record_round(&record);
+        assert_eq!(ws.hosts["web"].deployed.as_ref().unwrap().rev, "r1");
+        assert_eq!(ws.hosts["db"].held.as_ref().unwrap().time, 5);
     }
 
     #[test]

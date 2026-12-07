@@ -522,39 +522,12 @@ async fn check_once(cli: &Cli, only: Option<String>, state_dir: Option<PathBuf>)
             }
         };
         state.watch_mut(&w.name).last_seen = Some(rev.clone());
-        let ws = state.watches.get(&w.name).unwrap();
-        let hosts: Vec<runner::PlanHost> = w
-            .hosts
-            .keys()
-            .filter_map(|h| {
-                let hs = ws.hosts.get(h).cloned().unwrap_or_default();
-                let same = |s: &Option<state::Stamp>| {
-                    s.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str())
-                };
-                if hs.paused
-                    || same(&hs.deployed)
-                    || (!hs.approved && same(&hs.held))
-                    // Approval buys one round past a failed/cancelled
-                    // park too (consumed by that round's outcome) —
-                    // same rule as the daemon.
-                    || (!hs.approved
-                        && hs.failed.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str()))
-                {
-                    return None;
-                }
-                Some(runner::PlanHost {
-                    name: h.clone(),
-                    adopt: !hs.approved && hs.deployed.is_none(),
-                    // Approval bypasses the drift guard for the one
-                    // round it buys — same rule as the daemon.
-                    recorded_toplevels: if hs.approved {
-                        Default::default()
-                    } else {
-                        hs.deployed_toplevels.clone()
-                    },
-                })
-            })
-            .collect();
+        let hosts = state
+            .watches
+            .get(&w.name)
+            .unwrap()
+            .plan_round(w.hosts.keys(), &rev)
+            .run;
         if hosts.is_empty() {
             println!("{}: up to date at {}", w.name, short(&rev));
             state.save(&cfg.state_dir)?;
@@ -572,16 +545,11 @@ async fn check_once(cli: &Cli, only: Option<String>, state_dir: Option<PathBuf>)
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let record =
             runner::execute(&cfg.state_dir, w, &cfg.notify, plan, &log_tx, cancel_rx).await;
-        let time = record.finished.unwrap_or_else(state::now_unix);
-        for hr in &record.hosts {
-            any_failed |= hr.outcome == wire::Outcome::Failed;
-            state
-                .watch_mut(&w.name)
-                .hosts
-                .entry(hr.host.clone())
-                .or_default()
-                .apply_outcome(hr, &rev, time);
-        }
+        any_failed |= record
+            .hosts
+            .iter()
+            .any(|hr| hr.outcome == wire::Outcome::Failed);
+        state.watch_mut(&w.name).record_round(&record);
         for line in &record.log {
             println!("{line}");
         }

@@ -861,51 +861,13 @@ impl Daemon {
 
         // Which hosts need this revision?
         let wcfg = self.watch_cfg(watch).expect("checked above");
-        let mut hosts = Vec::new();
-        let ws = self.state.watches.get(watch).expect("just created");
-        for name in wcfg.hosts.keys() {
-            let hs = ws.hosts.get(name).cloned().unwrap_or_default();
-            if hs.paused {
-                continue;
-            }
-            if hs.deployed.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str()) {
-                continue;
-            }
-            // No same-commit retry: a host that failed at this revision
-            // waits for a new one — unless the human approved, which
-            // buys exactly one more round (consumed by that round's
-            // outcome, so a persistent failure can't retry-storm).
-            // Without this, a host cancelled at the tip revision was
-            // stuck: approve did nothing and no force-deploy exists.
-            if !hs.approved && hs.failed.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str()) {
-                continue;
-            }
-            // Held at this revision: the human hasn't blessed the agent
-            // for this host yet. A *new* revision re-probes (the host
-            // may have caught up), same one waits — unless the human
-            // approved, which is exactly the blessing.
-            if !hs.approved && hs.held.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str()) {
-                continue;
-            }
-            hosts.push(crate::runner::PlanHost {
-                name: name.clone(),
-                // Unadopted = never successfully deployed by this
-                // agent. A past failure or cancel does NOT count as
-                // adoption — losing hold protection over a cancelled
-                // rollback attempt would be exactly backwards. An
-                // approval turns the probe-and-hold into a real deploy.
-                adopt: !hs.approved && hs.deployed.is_none(),
-                // Approval bypasses the drift guard the same way it
-                // bypasses the holds: empty baseline = guard off for
-                // the one round the approval buys.
-                recorded_toplevels: if hs.approved {
-                    Default::default()
-                } else {
-                    hs.deployed_toplevels.clone()
-                },
-            });
-        }
-        if hosts.is_empty() {
+        let round = self
+            .state
+            .watches
+            .get(watch)
+            .expect("just created")
+            .plan_round(wcfg.hosts.keys(), &rev);
+        if round.run.is_empty() {
             let short = &rev[..rev.len().min(12)];
             if changed {
                 tracing::info!("watch {watch}: {short} needs no deploys");
@@ -915,33 +877,14 @@ impl Daemon {
             // dead button in the TUI. Scheduled polls stay quiet
             // unless the head actually moved.
             if trigger != "poll" || changed {
-                let ws = self.state.watches.get(watch);
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(wcfg) = self.watch_cfg(watch) {
-                    for name in wcfg.hosts.keys() {
-                        let Some(hs) = ws.and_then(|w| w.hosts.get(name)) else {
-                            continue;
-                        };
-                        let at = |s: &Option<crate::state::Stamp>| {
-                            s.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str())
-                        };
-                        let why = if hs.paused {
-                            "paused"
-                        } else if at(&hs.deployed) {
-                            "already deployed"
-                        } else if hs.failed.as_ref().map(|s| s.rev.as_str()) == Some(rev.as_str()) {
-                            "parked at this revision (approve, or push a new commit)"
-                        } else if at(&hs.held) {
-                            "held (approve to let the next round deploy)"
-                        } else {
-                            continue;
-                        };
-                        parts.push(format!("{name}: {why}"));
-                    }
-                }
-                let detail = if parts.is_empty() {
+                let detail = if round.skipped.is_empty() {
                     String::new()
                 } else {
+                    let parts: Vec<String> = round
+                        .skipped
+                        .iter()
+                        .map(|(name, why)| format!("{name}: {}", why.explain()))
+                        .collect();
                     format!(" — {}", parts.join("; "))
                 };
                 let _ = self.log_tx.send(format!(
@@ -951,6 +894,7 @@ impl Daemon {
             self.save_state();
             return;
         }
+        let hosts = round.run;
         let run_id = self.state.take_run_id();
         self.spawn_run(
             watch,
@@ -1005,17 +949,7 @@ impl Daemon {
     }
 
     async fn finish_run(&mut self, watch: String, record: crate::state::RunRecord) {
-        let rev = record.rev.clone();
-        let time = record.finished.unwrap_or_else(now_unix);
-        {
-            let ws = self.state.watch_mut(&watch);
-            for hr in &record.hosts {
-                ws.hosts
-                    .entry(hr.host.clone())
-                    .or_default()
-                    .apply_outcome(hr, &rev, time);
-            }
-        }
+        self.state.watch_mut(&watch).record_round(&record);
         let had_offline = record
             .hosts
             .iter()
