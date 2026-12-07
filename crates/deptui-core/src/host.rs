@@ -2138,6 +2138,172 @@ pub async fn check_build_plan(
     }
 }
 
+/// Byte count as `"1.5 MiB"` — shared by every size the views show.
+pub fn humanise_bytes(b: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = b as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{b} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+impl BuildPlan {
+    /// Render a build plan as job-log lines, as `(text, is_err)` pairs.
+    ///
+    /// The build list is what the user is actually after — "this deploy will
+    /// compile ollama" is the fact that has to arrive *before* the deploy,
+    /// not forty minutes into it — so it is listed by name and marked as a
+    /// warning. Fetching is routine and stays neutral.
+    pub fn describe(&self, node: &str, profile: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        if self.nothing_to_do {
+            out.push((
+                format!("[plan] {node}.{profile}: already realised — nothing to build or fetch"),
+                false,
+            ));
+            return out;
+        }
+
+        if self.builds_anything() {
+            out.push((
+                format!(
+                    "[plan] {node}.{profile}: {} derivation(s) will be COMPILED",
+                    self.to_build.len()
+                ),
+                true,
+            ));
+            // Cap the list: a from-scratch system is hundreds of entries and
+            // would bury everything else in the log.
+            const MAX_LISTED: usize = 12;
+            for name in self.build_labels().iter().take(MAX_LISTED) {
+                out.push((format!("[plan]   ⚒ {name}"), true));
+            }
+            if self.to_build.len() > MAX_LISTED {
+                out.push((
+                    format!("[plan]   … +{} more", self.to_build.len() - MAX_LISTED),
+                    true,
+                ));
+            }
+        } else {
+            out.push((
+                format!("[plan] {node}.{profile}: nothing to compile"),
+                false,
+            ));
+        }
+
+        if !self.to_fetch.is_empty() {
+            let size = self
+                .download_bytes
+                .map(|b| format!(" ({} download)", humanise_bytes(b)))
+                .unwrap_or_default();
+            out.push((
+                format!(
+                    "[plan] {node}.{profile}: {} path(s) will be fetched{size}",
+                    self.to_fetch.len()
+                ),
+                false,
+            ));
+        }
+        out
+    }
+}
+
+impl SubstituterDrift {
+    /// Turn a drift result into the lines the job log shows, as
+    /// `(text, is_err)` pairs.
+    ///
+    /// The wording is deliberately specific about *why* the cache can't be
+    /// used, because the symptom (a deploy that compiles for 40 minutes) is
+    /// nowhere near the cause (a substituter that only goes live once
+    /// `nix-daemon` restarts, which happens after the build).
+    pub fn describe(&self, node: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        if !self.has_drift() {
+            out.push((
+                format!(
+                    "[cache] {node}: no new substituters — the {} store can already fetch \
+    everything this closure declares",
+                    self.site.label()
+                ),
+                false,
+            ));
+        } else {
+            let n = self.added_substituters.len();
+            if n > 0 {
+                let where_ = match self.site {
+                    BuildSite::Remote => "the target's nix-daemon",
+                    BuildSite::Local => "this machine's nix",
+                };
+                out.push((
+                    format!(
+                        "[cache] {node}: this deploy adds {n} cache(s) that {where_} does not have \
+    yet — the build runs before the new nix.conf is active, so it cannot use them"
+                    ),
+                    true,
+                ));
+                for url in &self.added_substituters {
+                    out.push((format!("[cache]   + {url}"), true));
+                }
+            }
+            if !self.added_keys.is_empty() {
+                out.push((
+                    format!(
+                        "[cache] {node}: {} new trusted-public-key(s) — a cache without its key is \
+    still unusable",
+                        self.added_keys.len()
+                    ),
+                    true,
+                ));
+                for key in &self.added_keys {
+                    // Keys are long; the name before `:` is the identifying part.
+                    let short = key.split_once(':').map(|(n, _)| n).unwrap_or(key);
+                    out.push((format!("[cache]   + {short}:…"), true));
+                }
+            }
+            out.push((
+                match self.site {
+                    BuildSite::Remote => format!(
+                        "[cache] {node}: remote builds fetch from the *target's* nix.conf, so \
+    `-- --option extra-substituters …` will not help here"
+                    ),
+                    BuildSite::Local => format!(
+                        "[cache] {node}: local build — pass the cache to this deploy with \
+    `-- --option extra-substituters <url> --option extra-trusted-public-keys <key>`"
+                    ),
+                },
+                false,
+            ));
+        }
+        if !self.removed_substituters.is_empty() {
+            out.push((
+                format!(
+                    "[cache] {node}: {} cache(s) present now but absent from the new config",
+                    self.removed_substituters.len()
+                ),
+                false,
+            ));
+        }
+        if self.ssh_user_trusted == Some(false) {
+            let user = self.ssh_user.as_deref().unwrap_or("the ssh user");
+            out.push((
+                format!(
+                    "[cache] {node}: `{user}` is not in the target's `trusted-users` — substituter \
+    overrides sent to that host are silently ignored, with no warning from nix"
+                ),
+                true,
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2811,5 +2977,157 @@ max-jobs = 8
         // user makes nix ignore substituter overrides without warning.
         let trusted = vec!["root".to_string()];
         assert!(!user_is_trusted(&trusted, "deploy", &["users".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn drift(site: BuildSite, added: &[&str], keys: &[&str]) -> SubstituterDrift {
+        SubstituterDrift {
+            site,
+            added_substituters: added.iter().map(|s| s.to_string()).collect(),
+            added_keys: keys.iter().map(|s| s.to_string()).collect(),
+            removed_substituters: Vec::new(),
+            ssh_user: None,
+            ssh_user_trusted: None,
+        }
+    }
+
+    /// `build`/`fetch` are package names; the helper turns them into
+    /// plausible store paths so `build_labels()` round-trips.
+    fn plan(build: &[&str], fetch: &[&str], download: Option<u64>) -> BuildPlan {
+        let path = |n: &str, drv: bool| {
+            format!(
+                "/nix/store/00000000000000000000000000000000-{n}{}",
+                if drv { ".drv" } else { "" }
+            )
+        };
+        BuildPlan {
+            to_build: build.iter().map(|s| path(s, true)).collect(),
+            to_fetch: fetch.iter().map(|s| path(s, false)).collect(),
+            build_outputs: build.iter().map(|s| path(s, false)).collect(),
+            download_bytes: download,
+            unpacked_bytes: None,
+            nothing_to_do: build.is_empty() && fetch.is_empty() && download.is_none(),
+        }
+    }
+
+    #[test]
+    fn describe_plan_names_what_will_be_compiled() {
+        let p = plan(
+            &["ollama-0.5.4", "cuda-merged-12.4"],
+            &["hello-2.12"],
+            Some(1024 * 1024),
+        );
+        let lines = p.describe("gpu", "system");
+        let joined = lines
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("ollama-0.5.4"), "{joined}");
+        assert!(
+            joined.contains("2 derivation(s) will be COMPILED"),
+            "{joined}"
+        );
+        assert!(joined.contains("1.0 MiB download"), "{joined}");
+        // Compiling is the part that has to stand out.
+        assert!(lines
+            .iter()
+            .any(|(t, is_err)| *is_err && t.contains("ollama")));
+    }
+
+    #[test]
+    fn describe_plan_is_quiet_when_nothing_compiles() {
+        let p = plan(&[], &["hello-2.12"], Some(2048));
+        let lines = p.describe("host", "system");
+        assert!(
+            lines.iter().all(|(_, is_err)| !*is_err),
+            "a fetch-only plan should raise no warnings: {lines:?}",
+        );
+    }
+
+    #[test]
+    fn describe_plan_reports_a_no_op_deploy() {
+        let p = plan(&[], &[], None);
+        let lines = p.describe("host", "system");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].0.contains("nothing to build or fetch"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn describe_plan_caps_a_huge_build_list() {
+        let names: Vec<String> = (0..40).map(|i| format!("pkg-{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let lines = plan(&refs, &[], None).describe("host", "system");
+        assert!(
+            lines.len() < 20,
+            "a 40-entry build list must not flood the log: {} lines",
+            lines.len(),
+        );
+        assert!(
+            lines.iter().any(|(t, _)| t.contains("+28 more")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn describe_drift_names_the_cache_it_cannot_use() {
+        let d = drift(BuildSite::Remote, &["https://cache.nixos-cuda.org"], &[]);
+        let lines = d.describe("gpu");
+        let joined = lines
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("https://cache.nixos-cuda.org"), "{joined}");
+        assert!(joined.contains("adds 1 cache"), "{joined}");
+        // The remote case must not suggest the local remedy, which is
+        // inert across the ssh-ng store boundary.
+        assert!(
+            !joined.contains("pass the cache to this deploy"),
+            "remote drift should not suggest extra build args: {joined}",
+        );
+        assert!(lines.iter().any(|(_, is_err)| *is_err));
+    }
+
+    #[test]
+    fn describe_drift_suggests_build_args_for_local_builds() {
+        let d = drift(BuildSite::Local, &["https://extra"], &[]);
+        let joined = d.describe("host")
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("extra-substituters"), "{joined}");
+    }
+
+    #[test]
+    fn describe_drift_is_quiet_when_nothing_was_added() {
+        let d = drift(BuildSite::Remote, &[], &[]);
+        let lines = d.describe("host");
+        assert!(
+            lines.iter().all(|(_, is_err)| !*is_err),
+            "no drift should produce no error lines: {lines:?}",
+        );
+    }
+
+    #[test]
+    fn describe_drift_flags_an_untrusted_ssh_user() {
+        let mut d = drift(BuildSite::Remote, &[], &[]);
+        d.ssh_user = Some("deploy".into());
+        d.ssh_user_trusted = Some(false);
+        let lines = d.describe("host");
+        assert!(
+            lines
+                .iter()
+                .any(|(t, is_err)| *is_err && t.contains("trusted-users")),
+            "{lines:?}",
+        );
     }
 }

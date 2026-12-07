@@ -29,7 +29,7 @@ use crate::app::{
     App, FocusPane, InputMode, LastDeploy, OverrideField, PromptSource, VisualMode, COMMANDS,
 };
 use crate::deploy::{Mode, ProfileSel, TOGGLES};
-use crate::host::{LogKind, PkgChange, Reachability, UpdateState};
+use crate::host::{humanise_bytes, LogKind, PkgChange, Reachability, UpdateState};
 use crate::theme;
 use deptui_core::agentwire::{short_rev, Action, HostVerdict, Tone};
 
@@ -1019,21 +1019,6 @@ fn size_delta_span(local: u64, remote: u64) -> Span<'static> {
 
 /// Bytes → short human-readable string (B / KiB / MiB / GiB). Uses
 /// binary prefixes to match `nix`.
-pub fn humanise_bytes(b: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = b as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{b} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// Render a past `SystemTime` as a short "Xs ago" string. Falls back
 /// to "just now" for anything under a second and for clock skew. Kept
 /// simple on purpose — we only need enough resolution for a user to
