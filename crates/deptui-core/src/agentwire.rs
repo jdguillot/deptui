@@ -216,14 +216,14 @@ pub struct HostStatus {
     #[serde(default)]
     pub approved: bool,
     /// With `failed_rev`: the park was the user's own cancel, not a
-    /// failed deploy. Absent from agents before 0.20 (see
+    /// failed deploy. Absent from agents before 0.19.3 (see
     /// [`Self::is_cancelled`] for the fallback).
     #[serde(default)]
     pub failed_cancelled: Option<bool>,
 }
 
 impl HostStatus {
-    /// The park at `failed_rev` was a user cancel. Agents before 0.20
+    /// The park at `failed_rev` was a user cancel. Agents before 0.19.3
     /// didn't say; their cancel message always contained "cancelled",
     /// so that is the fallback — here and nowhere else.
     pub fn is_cancelled(&self) -> bool {

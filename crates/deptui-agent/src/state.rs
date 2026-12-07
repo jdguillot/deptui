@@ -301,7 +301,7 @@ pub struct FailStamp {
     pub time: u64,
     pub message: String,
     /// The park was the user's cancel. `None` in state files written
-    /// before 0.20; the TUI falls back to the message for those.
+    /// before 0.19.3; the TUI falls back to the message for those.
     #[serde(default)]
     pub cancelled: Option<bool>,
 }

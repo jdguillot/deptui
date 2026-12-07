@@ -10,6 +10,8 @@ release is tagged `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.19.3] — 2026-12-07
+
 ### Fixed
 
 - **Approving a hold now shows in the agent view's watches pane**

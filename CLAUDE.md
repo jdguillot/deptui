@@ -83,7 +83,7 @@ blocks in the source modules:
 - `secret.rs` / `copysel.rs` — `SecretBuf` redaction and growth;
   terminal-style copy extraction.
 - `agentwire.rs` (core) — `HostVerdict` precedence table, cancel
-  fallback for pre-0.20 agents, `segments` wording, `Outcome` serde
+  fallback for pre-0.19.3 agents, `segments` wording, `Outcome` serde
   compatibility with the old strings.
 - `state.rs` (agent) — `plan_round` skip reasons, approval override,
   adopt/drift-baseline choice, `record_round`.
