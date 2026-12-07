@@ -1359,6 +1359,91 @@ impl App {
         }
     }
 
+    /// The job-log keys, shared by the main screen and the agent view
+    /// (whose log lives in the same buffers while it is open). Returns
+    /// true when the key was consumed. `log_focused` says whether the
+    /// log pane has focus; `focus_log` gives it focus (`v`/`V` start a
+    /// selection from any pane). Esc unwinds one step — selection,
+    /// then search — and is left to the caller once nothing is left.
+    fn handle_log_key(
+        &mut self,
+        key: KeyEvent,
+        log_focused: bool,
+        focus_log: fn(&mut Self),
+    ) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+        match key.code {
+            // vim `G`: snap back to the tail and resume following.
+            KeyCode::Char('G') => {
+                self.snap_to_tail();
+                return true;
+            }
+            // vim `g`: jump to the top of the focused pane.
+            KeyCode::Char('g') => {
+                self.jump_to_top();
+                return true;
+            }
+            KeyCode::Esc if self.visual_sel.is_some() => {
+                self.visual_sel = None;
+                return true;
+            }
+            KeyCode::Esc if self.log_search.is_some() => {
+                self.clear_log_search();
+                return true;
+            }
+            // From any pane: the obvious gesture right after a deploy
+            // (focus still on Hosts) used to do nothing.
+            KeyCode::Char('v') => {
+                focus_log(self);
+                self.enter_visual_mode(VisualMode::Char);
+                return true;
+            }
+            KeyCode::Char('V') => {
+                focus_log(self);
+                self.enter_visual_mode(VisualMode::Line);
+                return true;
+            }
+            KeyCode::Char('/') if !shift => {
+                self.input = InputMode::SearchLog { buf: String::new() };
+                return true;
+            }
+            // `n`/`N` from any pane: the search is global, so are its
+            // results. Shift+n is `N` on terminals that report it so.
+            KeyCode::Char('n') | KeyCode::Char('N') if self.log_search.is_some() => {
+                self.search_job_log_jump(if shift { -1 } else { 1 });
+                return true;
+            }
+            _ => {}
+        }
+        if !log_focused {
+            return false;
+        }
+        if let Some(mode) = self.visual_sel.as_ref().map(|s| s.mode) {
+            let char_mode = mode == VisualMode::Char;
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.visual_move_cursor(-1, 0),
+                KeyCode::Down | KeyCode::Char('j') => self.visual_move_cursor(1, 0),
+                // Columns only mean something in char mode.
+                KeyCode::Left | KeyCode::Char('h') if char_mode => self.visual_move_cursor(0, -1),
+                KeyCode::Right | KeyCode::Char('l') if char_mode => self.visual_move_cursor(0, 1),
+                KeyCode::Char('y') => self.yank_visual(),
+                // Any other key leaves visual mode and keeps going.
+                _ => {
+                    self.visual_sel = None;
+                    return false;
+                }
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_job_log(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_job_log(-1),
+            _ => return false,
+        }
+        true
+    }
+
     fn handle_key_normal(&mut self, key: KeyEvent) {
         // Treat "uppercase letter" as shift-held even if the modifier
         // bit isn't set — some terminals report Char('H') without
@@ -1435,16 +1520,15 @@ impl App {
                     self.refresh_build_plan_for_selected();
                     return;
                 }
-                // Shift+G: vim-style "go to end" — snap the focused
-                // scroll pane back to its tail (auto-follow). Useful
-                // after the user has scrolled up to read history and
-                // wants to resume tailing the live log.
-                KeyCode::Char('G') => {
-                    self.snap_to_tail();
-                    return;
-                }
                 _ => {}
             }
+        }
+
+        // ---- job-log keys, shared verbatim with the agent view ----
+        if self.handle_log_key(key, self.focus == FocusPane::JobLog, |app| {
+            app.focus = FocusPane::JobLog
+        }) {
+            return;
         }
 
         // ---- global keys (any focus, unshifted) ----
@@ -1468,50 +1552,10 @@ impl App {
                 };
                 return;
             }
-            // Esc was an accidental quit before — now it just no-ops
-            // in Normal mode so a stray escape doesn't kill the TUI.
-            // Modal handlers (override / confirm / identity picker)
-            // still consume Esc to back out themselves. If visual
-            // selection is active, Esc clears it first.
-            KeyCode::Esc => {
-                // One step back per press, like vim: cancel the selection
-                // first, and only clear the search once nothing is
-                // selected. Doing both at once made a stray Esc during a
-                // selection also lose the query the user was following.
-                if self.visual_sel.is_some() {
-                    self.visual_sel = None;
-                } else if self.log_search.is_some() {
-                    self.clear_log_search();
-                }
-                return;
-            }
-            // Vim-style "g" → scroll/jump to the top of whatever the
-            // focused pane is showing. This used to be a direct-jump
-            // to the Hosts pane; it got repurposed because `gg`/`G`
-            // for top/bottom is more useful on the log panes and the
-            // user reaches Hosts via Tab/Shift+H anyway. `G` snaps
-            // to the tail (handled in the shift block above).
-            KeyCode::Char('g') => {
-                self.jump_to_top();
-                return;
-            }
-            // `v` / `V` start a job-log selection from *any* pane.
-            // They used to be reachable only once the job log already
-            // had focus, so the obvious gesture right after a deploy —
-            // focus is still on Hosts — silently did nothing. Focusing
-            // the pane here also means an empty log shows its "no
-            // output for this host" hint instead of just ignoring the
-            // keypress.
-            KeyCode::Char('v') => {
-                self.focus = FocusPane::JobLog;
-                self.enter_visual_mode(VisualMode::Char);
-                return;
-            }
-            KeyCode::Char('V') => {
-                self.focus = FocusPane::JobLog;
-                self.enter_visual_mode(VisualMode::Line);
-                return;
-            }
+            // Esc was an accidental quit before; with no selection or
+            // search left to unwind (handle_log_key) it is a no-op, so a
+            // stray escape doesn't kill the TUI.
+            KeyCode::Esc => return,
             // btop-style direct pane jumps. Picked letters that don't
             // collide with anything else: `f` = focus hosts (the
             // obvious `h` is taken by the home-profile shortcut and
@@ -1544,29 +1588,6 @@ impl App {
         // but leave h/l alone so they fall through to the global
         // action keys below (e.g. `h` = home profile).
 
-        // `/` opens the job-log search from any pane, matching how vim
-        // and lazygit make search always reachable.
-        if key.code == KeyCode::Char('/') && !shift {
-            self.input = InputMode::SearchLog { buf: String::new() };
-            return;
-        }
-
-        // `n`/`N` jump between search matches from any pane — the search
-        // is global so navigating results should be too.
-        if self.log_search.is_some() {
-            match key.code {
-                KeyCode::Char('n') if !shift => {
-                    self.search_job_log_jump(1);
-                    return;
-                }
-                KeyCode::Char('N') => {
-                    self.search_job_log_jump(-1);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
         match self.focus {
             FocusPane::Hosts => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1583,70 +1604,8 @@ impl App {
                 }
                 _ => {}
             },
-            FocusPane::JobLog => {
-                // --- visual mode intercept ---
-                if self.visual_sel.is_some() {
-                    match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            self.visual_move_cursor(-1, 0);
-                            return;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            self.visual_move_cursor(1, 0);
-                            return;
-                        }
-                        KeyCode::Left | KeyCode::Char('h')
-                            if matches!(
-                                self.visual_sel.as_ref().map(|s| s.mode),
-                                Some(VisualMode::Char)
-                            ) =>
-                        {
-                            self.visual_move_cursor(0, -1);
-                            return;
-                        }
-                        KeyCode::Right | KeyCode::Char('l')
-                            if matches!(
-                                self.visual_sel.as_ref().map(|s| s.mode),
-                                Some(VisualMode::Char)
-                            ) =>
-                        {
-                            self.visual_move_cursor(0, 1);
-                            return;
-                        }
-                        KeyCode::Char('y') => {
-                            self.yank_visual();
-                            return;
-                        }
-                        // Esc is handled by the global early-exit above.
-                        // Any other key exits visual mode and falls through.
-                        _ => {
-                            self.visual_sel = None;
-                        }
-                    }
-                }
-
-                match key.code {
-                    // Enter char-visual mode.
-                    KeyCode::Char('v') => {
-                        self.enter_visual_mode(VisualMode::Char);
-                        return;
-                    }
-                    // Enter line-visual mode.
-                    KeyCode::Char('V') => {
-                        self.enter_visual_mode(VisualMode::Line);
-                        return;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.scroll_job_log(1);
-                        return;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.scroll_job_log(-1);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
+            // Handled by handle_log_key above.
+            FocusPane::JobLog => {}
             FocusPane::Toggles => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => {
                     self.move_toggle_index(-1);
@@ -3740,100 +3699,31 @@ resolve the paths so they can be seeded",
             return;
         }
 
-        // ---- log keys, global exactly like the main screen ----
-        // The buffers are swapped while the view is open, so these are
-        // the same handlers the main job log uses — full parity by
-        // construction.
-        match key.code {
-            KeyCode::Char('/') => {
-                self.input = InputMode::SearchLog { buf: String::new() };
-                return;
-            }
-            KeyCode::Char('n') if self.log_search.is_some() => {
-                self.search_job_log_jump(1);
-                return;
-            }
-            KeyCode::Char('N') if self.log_search.is_some() => {
-                self.search_job_log_jump(-1);
-                return;
-            }
-            KeyCode::Char('v') => {
-                self.agent.log_focused = true;
-                self.enter_visual_mode(VisualMode::Char);
-                return;
-            }
-            KeyCode::Char('V') => {
-                self.agent.log_focused = true;
-                self.enter_visual_mode(VisualMode::Line);
-                return;
-            }
-            KeyCode::Char('y') if self.visual_sel.is_some() => {
-                self.yank_visual();
-                return;
-            }
-            KeyCode::Char('g') => {
-                self.jump_to_top();
-                return;
-            }
-            KeyCode::Char('G') => {
-                self.snap_to_tail();
-                return;
-            }
-            KeyCode::Tab => {
-                self.agent.log_focused = !self.agent.log_focused;
-                return;
-            }
-            _ => {}
+        // ---- log keys: the main screen's handler, not a copy ----
+        // The buffers are swapped while the view is open, so the same
+        // code drives both logs.
+        if self.handle_log_key(key, self.agent.log_focused, |app| {
+            app.agent.log_focused = true
+        }) {
+            return;
         }
-
-        // Visual mode owns the movement keys while active (same
-        // contract as the main screen's job-log arm).
-        if self.visual_sel.is_some() {
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.visual_move_cursor(-1, 0);
-                    return;
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.visual_move_cursor(1, 0);
-                    return;
-                }
-                KeyCode::Left | KeyCode::Char('h') => {
-                    self.visual_move_cursor(0, -1);
-                    return;
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    self.visual_move_cursor(0, 1);
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.visual_sel = None;
-                    return;
-                }
-                _ => {
-                    self.visual_sel = None;
-                }
-            }
+        if key.code == KeyCode::Tab {
+            self.agent.log_focused = !self.agent.log_focused;
+            return;
         }
 
         match key.code {
-            KeyCode::Esc if self.log_search.is_some() => {
-                // Same unwind order as the main screen: search clears
-                // before Esc means "close".
-                self.log_search = None;
-            }
+            // Esc reaches here only with no selection or search left
+            // to unwind (handle_log_key): then it means "close".
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('a') => self.close_agent_view(),
+            // The log pane's j/k scroll was consumed above.
             KeyCode::Char('j') | KeyCode::Down => {
-                if self.agent.log_focused {
-                    self.scroll_job_log(-1);
-                } else if !rows.is_empty() {
+                if !rows.is_empty() {
                     self.agent.sel = (self.agent.sel + 1) % rows.len();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                if self.agent.log_focused {
-                    self.scroll_job_log(1);
-                } else if !rows.is_empty() {
+                if !rows.is_empty() {
                     self.agent.sel = (self.agent.sel + rows.len() - 1) % rows.len();
                 }
             }
@@ -5161,6 +5051,60 @@ mod tests {
         app.override_mut("alpha").hostname = Some("10.0.0.1".into());
         assert!(app.overrides.contains_key("alpha"));
         assert!(app.override_for("alpha").is_active());
+    }
+
+    /// The main screen and the agent view drive their logs through one
+    /// handler: the same keys must leave the same selection and search
+    /// state. The copies this replaced had drifted (agent Esc kept a
+    /// stale match index; agent h/l moved columns in line mode).
+    #[test]
+    fn log_keys_behave_the_same_on_both_screens() {
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let seq = [
+            key(KeyCode::Char('v')),
+            key(KeyCode::Char('k')),
+            key(KeyCode::Char('l')),
+            key(KeyCode::Esc),
+            key(KeyCode::Char('V')),
+            key(KeyCode::Char('l')),
+            key(KeyCode::Char('h')),
+        ];
+        // (No leading Esc: with nothing to unwind it closes the agent
+        // view, which is the one intended difference.)
+        let search = [
+            key(KeyCode::Char('/')),
+            key(KeyCode::Char('l')),
+            key(KeyCode::Char('i')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Char('n')),
+        ];
+        let run = |agent: bool| {
+            let mut app = App::new(".".into(), sample_nodes());
+            app.agent.open = agent;
+            for i in 0..6 {
+                app.log.push(LogEntry {
+                    text: format!("line {i}"),
+                    is_err: false,
+                    host: None,
+                    kind: LogKind::Plain,
+                });
+            }
+            let mut snaps = Vec::new();
+            for k in seq.iter().chain(search.iter()) {
+                app.handle_key(*k);
+                snaps.push(format!(
+                    "{:?} {:?} {}",
+                    app.visual_sel, app.log_search, app.log_search_match_idx
+                ));
+            }
+            // Esc unwinds the search and resets its match index.
+            app.handle_key(key(KeyCode::Esc));
+            snaps.push(format!("{:?} {}", app.log_search, app.log_search_match_idx));
+            assert!(app.log_search.is_none(), "Esc must clear the search");
+            snaps
+        };
+        assert_eq!(run(false), run(true));
     }
 
     #[test]
