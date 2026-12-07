@@ -2263,25 +2263,26 @@ fn command_button(
     dot: Option<bool>,
     focused: bool,
 ) -> Vec<Span<'static>> {
-    let key_style;
-    let sep_style;
-    let label_style;
-    if focused {
+    let (key_style, sep_style, label_style) = if focused {
         let bg = theme::SURFACE_SEL;
-        key_style = Style::default()
-            .fg(theme::KEY)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD);
-        sep_style = Style::default().fg(theme::MUTED).bg(bg);
-        label_style = Style::default()
-            .fg(theme::EMPHASIS)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD);
+        (
+            Style::default()
+                .fg(theme::KEY)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme::MUTED).bg(bg),
+            Style::default()
+                .fg(theme::EMPHASIS)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
-        key_style = Style::default().fg(theme::KEY);
-        sep_style = Style::default().fg(theme::MUTED);
-        label_style = Style::default();
-    }
+        (
+            Style::default().fg(theme::KEY),
+            Style::default().fg(theme::MUTED),
+            Style::default(),
+        )
+    };
     let mut spans = vec![
         Span::styled(format!(" {key}"), key_style),
         Span::styled(":", sep_style),

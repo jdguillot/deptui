@@ -8,6 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # fmt + clippy run on the dev shell's toolchain (`nix develop`, from
+  # flake.lock's nixpkgs), so CI lints exactly what you lint locally and
+  # a new stable release's lints can't break main overnight. Bump this
+  # together with flake.lock.
+  LINT_TOOLCHAIN: "1.97.1"
 
 jobs:
   build:
@@ -17,14 +22,16 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@master
       with:
+        toolchain: ${{ env.LINT_TOOLCHAIN }}
         components: clippy, rustfmt
     - uses: Swatinem/rust-cache@v2
     - name: Format
-      run: cargo fmt --all --check
+      run: cargo +${{ env.LINT_TOOLCHAIN }} fmt --all --check
     - name: Clippy
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo +${{ env.LINT_TOOLCHAIN }} clippy --all-targets -- -D warnings
     - name: Build
-      run: cargo build --verbose
+      run: cargo +stable build --verbose
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo +stable test --verbose
