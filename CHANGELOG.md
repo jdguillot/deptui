@@ -25,7 +25,9 @@ release is tagged `vX.Y.Z`.
   boot entry it installed and keeps using `--boot` until it sees the
   host booted into it (or into whatever its system profile names
   later), because a `switch` before the reboot fails for the same
-  reason. Status shows "reboot pending into …", and the success
+  reason. Both sides are compared as the toplevel: the profile is read
+  through its `init`, since deploy-rs points it at an `activatable-…`
+  wrapper that `/run/booted-system` never names. Status shows "reboot pending into …", and the success
   notification says the reboot is pending.
 
 ### Fixed

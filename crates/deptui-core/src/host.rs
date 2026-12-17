@@ -588,8 +588,9 @@ pub async fn read_remote_profile_path(
     Ok(Some(first.to_string()))
 }
 
-/// A NixOS host's boot picture: what the system profile (the next
-/// boot entry) points at, and the generation the host last booted.
+/// A NixOS host's boot picture: the toplevel the system profile (the
+/// next boot entry) boots, and the generation the host last booted —
+/// both as the toplevel store path, so they compare directly.
 /// After a `--boot` deploy the two differ until the reboot; the
 /// agent's reboot tracking reads both in one ssh round-trip.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -620,8 +621,11 @@ pub async fn read_remote_boot_state(
     let out = ssh_capture(
         &target,
         // Always two lines, so a missing link reads as an empty line
-        // rather than shifting the other into its place.
-        r#"printf '%s\n%s\n' "$(readlink -f /nix/var/nix/profiles/system)" "$(readlink -f /run/booted-system)""#,
+        // rather than shifting the other into its place. The profile is
+        // read through its `init`: deploy-rs points the profile at an
+        // `activatable-…` wrapper, while `/run/booted-system` is the
+        // toplevel inside it, so the link itself never matches.
+        r#"printf '%s\n%s\n' "$(i=$(readlink -e /nix/var/nix/profiles/system/init) && dirname "$i")" "$(readlink -e /run/booted-system)""#,
         override_,
         askpass,
     )
