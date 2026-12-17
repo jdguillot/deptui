@@ -400,6 +400,8 @@ fn agent_status() -> deptui_core::agentwire::AgentStatus {
                     held_time: None,
                     approved: false,
                     failed_cancelled: None,
+                    boot_next: false,
+                    reboot_pending: None,
                 },
                 HostStatus {
                     name: "beta".into(),
@@ -418,6 +420,8 @@ fn agent_status() -> deptui_core::agentwire::AgentStatus {
                     held_time: None,
                     approved: false,
                     failed_cancelled: None,
+                    boot_next: false,
+                    reboot_pending: None,
                 },
             ],
         }],
@@ -497,6 +501,8 @@ fn agent_view_tells_locked_out_from_offline() {
             held_time: None,
             approved: false,
             failed_cancelled: None,
+            boot_next: false,
+            reboot_pending: None,
         },
         HostStatus {
             name: "lockedout".into(),
@@ -517,6 +523,8 @@ fn agent_view_tells_locked_out_from_offline() {
             held_time: None,
             approved: false,
             failed_cancelled: None,
+            boot_next: false,
+            reboot_pending: None,
         },
         HostStatus {
             name: "hung".into(),
@@ -535,6 +543,8 @@ fn agent_view_tells_locked_out_from_offline() {
             held_time: None,
             approved: false,
             failed_cancelled: None,
+            boot_next: false,
+            reboot_pending: None,
         },
     ];
     app.agent.status = Some(status);

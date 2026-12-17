@@ -161,6 +161,19 @@ pub struct HostState {
     /// re-armed by the next successful deploy.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployed_toplevels: BTreeMap<String, String>,
+    /// Set by `boot-next`: the next deploy of this host installs a boot
+    /// entry instead of switching, for a change `switch` cannot apply
+    /// to the running system (an out-of-tree driver against its loaded
+    /// module). Consumed by the first successful deploy; failures keep
+    /// it, since the change it was set for is still coming.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boot_next: bool,
+    /// The system store path a `--boot` deploy installed and the host
+    /// has not booted yet. While set, every deploy uses `--boot`: the
+    /// old generation is still the one running, so a later `switch`
+    /// fails for the same reason the first one would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot_pending: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +236,26 @@ impl HostState {
             } else {
                 self.deployed_toplevels.clone()
             },
+            boot_next: self.boot_next,
+            reboot_pending: self.reboot_pending.clone(),
         })
+    }
+
+    /// What a deploy and an adoption both establish: the host runs
+    /// `rev`, and every park, hold and pending stamp is history.
+    fn apply_success(&mut self, hr: &HostRun, rev: &str, time: u64) {
+        self.deployed = Some(Stamp {
+            rev: rev.to_string(),
+            time,
+        });
+        self.failed = None;
+        self.offline = None;
+        self.held = None;
+        // We just got in; whatever ssh said before is history.
+        self.unreachable = None;
+        // The ok was for this update; consumed.
+        self.approved = false;
+        self.deployed_toplevels = hr.toplevels.clone();
     }
 
     /// Fold one run outcome into the host's standing state. The single
@@ -232,20 +264,17 @@ impl HostState {
     /// supersedes.
     pub fn apply_outcome(&mut self, hr: &HostRun, rev: &str, time: u64) {
         match hr.outcome {
-            Outcome::Ok | Outcome::Adopted => {
-                self.deployed = Some(Stamp {
-                    rev: rev.to_string(),
-                    time,
-                });
-                self.failed = None;
-                self.offline = None;
-                self.held = None;
-                // We just got in; whatever ssh said before is history.
-                self.unreachable = None;
-                // The ok was for this update; consumed.
-                self.approved = false;
-                self.deployed_toplevels = hr.toplevels.clone();
+            Outcome::Ok => {
+                // A deploy either installed a boot entry (pending until
+                // the host boots it) or switched, which the runner only
+                // does once nothing is pending.
+                self.reboot_pending = hr.reboot_pending.clone();
+                self.boot_next = false;
+                self.apply_success(hr, rev, time);
             }
+            // Nothing was pushed: the boot flags describe the host's
+            // next real deploy and stand.
+            Outcome::Adopted => self.apply_success(hr, rev, time),
             Outcome::Held => {
                 self.held = Some(Stamp {
                     rev: rev.to_string(),
@@ -339,6 +368,11 @@ pub struct HostRun {
     /// failed — the guard disarms rather than holding on stale data.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toplevels: BTreeMap<String, String>,
+    /// For [`Outcome::Ok`]: the system store path this deploy installed
+    /// as the next boot entry, when it ran with `--boot` — recorded into
+    /// [`HostState::reboot_pending`]. `None` = it switched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot_pending: Option<String>,
 }
 
 pub fn now_unix() -> u64 {
@@ -446,6 +480,7 @@ mod tests {
             message: message.map(str::to_string),
             target: Some("root@web.lan".into()),
             toplevels: Default::default(),
+            reboot_pending: None,
         }
     }
 
@@ -567,6 +602,65 @@ mod tests {
                 "approval disarms the drift guard"
             );
         }
+    }
+
+    #[test]
+    fn boot_flags_ride_the_plan_and_follow_the_outcome() {
+        let mut hs = HostState {
+            deployed: stamp("r0"),
+            boot_next: true,
+            ..Default::default()
+        };
+        let plan = plan_one(hs.clone(), "r1");
+        assert!(plan.run[0].boot_next);
+        assert_eq!(plan.run[0].reboot_pending, None);
+
+        // A failure keeps the request: the change it was set for is
+        // still on its way.
+        hs.apply_outcome(&run(Outcome::Failed, Some("boom")), "r1", 2);
+        assert!(hs.boot_next);
+
+        // The boot deploy consumes it and leaves the entry pending.
+        let mut ok = run(Outcome::Ok, None);
+        ok.reboot_pending = Some("/nix/store/new".into());
+        hs.apply_outcome(&ok, "r2", 3);
+        assert!(!hs.boot_next);
+        assert_eq!(hs.reboot_pending.as_deref(), Some("/nix/store/new"));
+        let plan = plan_one(hs.clone(), "r3");
+        assert_eq!(
+            plan.run[0].reboot_pending.as_deref(),
+            Some("/nix/store/new")
+        );
+
+        // A failed round while pending keeps the entry pending.
+        hs.apply_outcome(&run(Outcome::Failed, Some("boom")), "r3", 4);
+        assert_eq!(hs.reboot_pending.as_deref(), Some("/nix/store/new"));
+
+        // A switch (the runner only switches once the host booted the
+        // entry) clears it.
+        hs.apply_outcome(&run(Outcome::Ok, None), "r4", 5);
+        assert_eq!(hs.reboot_pending, None);
+    }
+
+    #[test]
+    fn adoption_leaves_the_boot_flags_for_the_next_real_deploy() {
+        let mut hs = HostState {
+            boot_next: true,
+            reboot_pending: Some("/nix/store/new".into()),
+            ..Default::default()
+        };
+        hs.apply_outcome(&run(Outcome::Adopted, None), "r1", 2);
+        assert!(hs.boot_next);
+        assert_eq!(hs.reboot_pending.as_deref(), Some("/nix/store/new"));
+    }
+
+    #[test]
+    fn boot_flags_are_absent_from_the_file_until_set() {
+        let text = serde_json::to_string(&HostState::default()).unwrap();
+        assert!(!text.contains("boot_next") && !text.contains("reboot_pending"));
+        // Files written before the flags existed still load.
+        let old: HostState = serde_json::from_str(r#"{"paused":false}"#).unwrap();
+        assert!(!old.boot_next && old.reboot_pending.is_none());
     }
 
     #[test]

@@ -86,7 +86,10 @@ blocks in the source modules:
   fallback for pre-0.19.3 agents, `segments` wording, `Outcome` serde
   compatibility with the old strings.
 - `state.rs` (agent) — `plan_round` skip reasons, approval override,
-  adopt/drift-baseline choice, `record_round`.
+  adopt/drift-baseline choice, `record_round`, the `boot_next` /
+  `reboot_pending` lifecycle.
+- `runner.rs` (agent) — which profiles a boot override sends with
+  `--boot` (`deploy_steps`), and when a pending reboot counts as done.
 - `ui.rs` — `style_entry` round-trips a `host::ProgressLine` (the
   styled text equals the canonical text the producer formatted).
 

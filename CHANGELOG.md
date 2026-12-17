@@ -10,6 +10,32 @@ release is tagged `vX.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+
+- **`deptui-agent boot-next HOST`**: the host's next deploy installs
+  its system profile with `--boot` instead of switching, for a change
+  `switch` cannot apply to the running system — an out-of-tree kernel
+  driver whose loaded module the new userspace refuses, which used to
+  fail activation and roll the host back. Set it over the control
+  socket (CI can do so before a kick), withdraw it with `--revoke`.
+  The home profile still switches in the same deploy: home-manager has
+  no boot action, so a home profile sent with `--boot` was never
+  activated.
+- **Reboot tracking.** After any `--boot` deploy the agent records the
+  boot entry it installed and keeps using `--boot` until it sees the
+  host booted into it (or into whatever its system profile names
+  later), because a `switch` before the reboot fails for the same
+  reason. Status shows "reboot pending into …", and the success
+  notification says the reboot is pending.
+
+### Fixed
+
+- **A `mode = "boot"` host is no longer held after its reboot.** The
+  drift guard recorded the running system after a `--boot` deploy,
+  which is the *old* generation, so once the host rebooted into the
+  new one the next update read as an out-of-band change. It now
+  records the boot entry and compares against it until the reboot.
+
 ## [0.19.3] — 2026-12-07
 
 ### Fixed

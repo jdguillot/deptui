@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use deptui_core::agentwire::{OfflineKind, Outcome};
 use deptui_core::askpass::AskpassEnv;
-use deptui_core::deploy::{self, DeployRequest, LogLine, ProfileInfo};
+use deptui_core::deploy::{self, DeployRequest, LogLine, Mode, ProfileInfo, ProfileSel};
 use deptui_core::flake;
-use deptui_core::host::build_ssh_target;
+use deptui_core::host::{build_ssh_target, BootState};
 
 use crate::config::{NotifyConfig, WatchConfig};
 use crate::notify::{self, Event, EventKind};
@@ -44,6 +44,11 @@ pub struct PlanHost {
     /// for this round: no record yet (pre-guard state, first deploy),
     /// or an approval standing in as the human's override.
     pub recorded_toplevels: std::collections::BTreeMap<String, String>,
+    /// `boot-next` stands: deploy the system profile with `--boot`.
+    pub boot_next: bool,
+    /// A boot entry an earlier `--boot` deploy installed; until the host
+    /// is seen booted into it, this round uses `--boot` too.
+    pub reboot_pending: Option<String>,
 }
 
 /// How one host ended, when the deploy machinery itself didn't error.
@@ -53,6 +58,9 @@ pub enum DeployOutcome {
         /// round's drift-guard baseline. Empty when the read-back
         /// failed (guard disarms rather than holding on stale data).
         toplevels: std::collections::BTreeMap<String, String>,
+        /// The system boot entry installed, when the system profile went
+        /// out with `--boot`.
+        reboot_pending: Option<String>,
     },
     /// The pre-deploy probe could not get in and `catch_up` is on: the
     /// update stays pending and the daemon re-probes `target`. `kind`
@@ -333,6 +341,7 @@ pub async fn execute(
                     message: Some(msg.clone()),
                     target: None,
                     toplevels: Default::default(),
+                    reboot_pending: None,
                 });
                 notify::dispatch(
                     notify_cfg,
@@ -363,6 +372,7 @@ pub async fn execute(
                 message: Some("run cancelled before this host started".into()),
                 target: None,
                 toplevels: Default::default(),
+                reboot_pending: None,
             });
             continue;
         }
@@ -392,6 +402,7 @@ pub async fn execute(
                     message: None,
                     target: None,
                     toplevels,
+                    reboot_pending: None,
                 });
             }
             Ok(DeployOutcome::Held { message }) => {
@@ -408,6 +419,7 @@ pub async fn execute(
                     message: Some(message.clone()),
                     target: None,
                     toplevels: Default::default(),
+                    reboot_pending: None,
                 });
                 notify::dispatch(
                     notify_cfg,
@@ -428,6 +440,7 @@ pub async fn execute(
                     message: Some("cancelled by user".into()),
                     target: None,
                     toplevels: Default::default(),
+                    reboot_pending: None,
                 });
             }
             Ok(DeployOutcome::Offline {
@@ -480,12 +493,24 @@ pub async fn execute(
                     message: Some(message),
                     target: Some(target),
                     toplevels: Default::default(),
+                    reboot_pending: None,
                 });
             }
-            Ok(DeployOutcome::Deployed { toplevels }) => {
+            Ok(DeployOutcome::Deployed {
+                toplevels,
+                reboot_pending,
+            }) => {
                 log(
                     &mut record,
-                    format!("[{}] {host}: deployed {short}", watch.name),
+                    match &reboot_pending {
+                        Some(entry) => format!(
+                            "[{}] {host}: deployed {short} as the next boot entry ({}) — \
+                             reboot the host to run it",
+                            watch.name,
+                            short_store(entry)
+                        ),
+                        None => format!("[{}] {host}: deployed {short}", watch.name),
+                    },
                 );
                 record.hosts.push(HostRun {
                     host: host.clone(),
@@ -493,6 +518,7 @@ pub async fn execute(
                     message: None,
                     target: None,
                     toplevels,
+                    reboot_pending: reboot_pending.clone(),
                 });
                 notify::dispatch(
                     notify_cfg,
@@ -501,7 +527,13 @@ pub async fn execute(
                         &watch.name,
                         Some(host),
                         &plan.rev,
-                        format!("{host} deployed {short}"),
+                        if reboot_pending.is_some() {
+                            format!(
+                                "{host} deployed {short} as its next boot entry — reboot pending"
+                            )
+                        } else {
+                            format!("{host} deployed {short}")
+                        },
                     ),
                 );
             }
@@ -517,6 +549,7 @@ pub async fn execute(
                     message: Some(msg.clone()),
                     target: None,
                     toplevels: Default::default(),
+                    reboot_pending: None,
                 });
                 notify::dispatch(
                     notify_cfg,
@@ -643,6 +676,48 @@ async fn deploy_host(
         return Ok(DeployOutcome::Adopted { toplevels });
     }
 
+    // Boot override, decided before the drift guard because it changes
+    // what the guard reads. `boot-next` asks for one round of it; a boot
+    // entry an earlier round installed keeps it until the host is seen
+    // booted into that entry (or into whatever its system profile now
+    // names — a human may have deployed and rebooted meanwhile).
+    let mut boot_reason: Option<String> = None;
+    let mut pending_boot: Option<BootState> = None;
+    if let Some(entry) = &ph.reboot_pending {
+        let override_ = hc.ssh_override();
+        match deptui_core::host::read_remote_boot_state(node, &override_, &askpass_disabled()).await
+        {
+            Ok(b) if has_booted(&b, entry) => log(format!(
+                "[{host}] booted into {} — the pending reboot is done",
+                short_store(entry)
+            )),
+            Ok(b) => {
+                boot_reason = Some(format!(
+                    "boot entry {} is not running yet (booted: {})",
+                    short_store(entry),
+                    b.booted.as_deref().map(short_store).unwrap_or("unknown")
+                ));
+                pending_boot = Some(b);
+            }
+            // Unknown is not "rebooted": switching into a loaded
+            // module that may not match is the failure this exists for.
+            Err(e) => {
+                boot_reason = Some(format!(
+                    "couldn't read the host's boot state ({e:#}), so a reboot may still be pending"
+                ))
+            }
+        }
+    }
+    if ph.boot_next && boot_reason.is_none() {
+        boot_reason = Some("boot-next is set".into());
+    }
+    if boot_reason.is_some() && !profiles.iter().any(|p| p == "system") {
+        log(format!(
+            "[{host}] note: boot override ignored — this watch deploys no system profile"
+        ));
+        boot_reason = None;
+    }
+
     // Drift guard: the agent only overwrites what it put there. Each
     // recorded profile path is compared against what the host runs
     // right now; a mismatch means someone changed the host out-of-band
@@ -651,15 +726,20 @@ async fn deploy_host(
     // (a manual deploy of committed work is legitimate; uncommitted or
     // other-branch WIP is exactly what must not be overwritten).
     // Approval and `drift_guard = false` arrive here with an empty map.
+    // While a reboot is pending the agent's last system deploy is the
+    // boot entry, not the running generation, so that is what it reads.
     if hc.drift_guard() && !ph.recorded_toplevels.is_empty() {
         let override_ = hc.ssh_override();
         let askpass = askpass_disabled();
         for (profile, recorded) in &ph.recorded_toplevels {
-            let current = match deptui_core::host::read_remote_profile_path(
-                node, profile, &override_, &askpass,
-            )
-            .await
-            {
+            let read = match (profile.as_str(), &pending_boot) {
+                ("system", Some(b)) => Ok(b.profile.clone()),
+                _ => {
+                    deptui_core::host::read_remote_profile_path(node, profile, &override_, &askpass)
+                        .await
+                }
+            };
+            let current = match read {
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     return Ok(DeployOutcome::Held {
@@ -715,11 +795,24 @@ async fn deploy_host(
         ),
     );
 
-    let req = DeployRequest {
+    let selected = hc.profile_sel()?;
+    let configured = hc.deploy_mode()?;
+    let steps = deploy_steps(
+        selected,
+        configured,
+        boot_reason.is_some(),
+        profiles.iter().any(|p| p == "home"),
+    );
+    if let Some(why) = &boot_reason {
+        log(format!(
+            "[{host}] deploying the system profile with --boot: {why}"
+        ));
+    }
+    let make_req = |profile: ProfileSel, mode: Mode| DeployRequest {
         flake: flake_ref.to_string(),
         node: host.to_string(),
-        profile: hc.profile_sel()?,
-        mode: hc.deploy_mode()?,
+        profile,
+        mode,
         toggles: hc.toggles(),
         ssh_override: hc.ssh_override(),
         askpass: askpass_disabled(),
@@ -735,7 +828,112 @@ async fn deploy_host(
         seed: None,
         node_info: Some(node.clone()),
     };
+    for (profile, mode) in &steps {
+        match run_deploy(make_req(*profile, *mode), host, &mut cancel_rx, &mut log).await? {
+            RunEnd::Done => {}
+            RunEnd::Cancelled => return Ok(DeployOutcome::Cancelled),
+        }
+    }
 
+    // Arm the drift guard: read back what activation left on the host.
+    // All-or-nothing — a partial baseline would false-hold the profile
+    // it missed next round. A system profile sent with `--boot` left a
+    // boot entry, not a running generation: record that, and keep it
+    // as the reboot to wait for unless the host already runs it.
+    let system_booted = steps
+        .iter()
+        .any(|(p, m)| *m == Mode::Boot && *p != ProfileSel::Home)
+        && profiles.iter().any(|p| p == "system");
+    let override_ = hc.ssh_override();
+    let askpass = askpass_disabled();
+    let mut toplevels = std::collections::BTreeMap::new();
+    let mut reboot_pending = None;
+    for profile in &profiles {
+        let read = if profile == "system" && system_booted {
+            deptui_core::host::read_remote_boot_state(node, &override_, &askpass)
+                .await
+                .map(|b| {
+                    if b.profile.is_some() && b.profile != b.booted {
+                        reboot_pending = b.profile.clone();
+                    }
+                    b.profile
+                })
+        } else {
+            deptui_core::host::read_remote_profile_path(node, profile, &override_, &askpass).await
+        };
+        match read {
+            Ok(Some(p)) => {
+                toplevels.insert(profile.clone(), p);
+            }
+            _ => {
+                toplevels.clear();
+                break;
+            }
+        }
+    }
+    if toplevels.is_empty() {
+        log(format!(
+            "[{host}] note: couldn't read the deployed profile paths back — \
+             drift guard disarmed until the next successful deploy"
+        ));
+    }
+    if system_booted && reboot_pending.is_none() && !toplevels.is_empty() {
+        log(format!(
+            "[{host}] note: the host already runs the boot entry it was given — no reboot pending"
+        ));
+    }
+    Ok(DeployOutcome::Deployed {
+        toplevels,
+        reboot_pending,
+    })
+}
+
+/// The host has booted the entry it was waiting on, or whatever its
+/// system profile names now (a human deployed and rebooted meanwhile).
+fn has_booted(b: &BootState, entry: &str) -> bool {
+    match &b.booted {
+        Some(booted) => booted == entry || b.profile.as_ref() == Some(booted),
+        None => false,
+    }
+}
+
+/// The deploy-rs invocations for one host: `(profile, mode)` in order.
+/// A boot override touches only the system profile — home-manager has
+/// no boot action, so a home profile sent with `--boot` is never
+/// activated — and a host configured for `boot` already gets it.
+fn deploy_steps(
+    selected: ProfileSel,
+    configured: Mode,
+    boot_override: bool,
+    has_home: bool,
+) -> Vec<(ProfileSel, Mode)> {
+    if !boot_override || configured == Mode::Boot {
+        return vec![(selected, configured)];
+    }
+    match selected {
+        ProfileSel::All if has_home => vec![
+            (ProfileSel::System, Mode::Boot),
+            (ProfileSel::Home, configured),
+        ],
+        ProfileSel::All | ProfileSel::System => vec![(selected, Mode::Boot)],
+        ProfileSel::Home => vec![(selected, configured)],
+    }
+}
+
+enum RunEnd {
+    Done,
+    Cancelled,
+}
+
+/// One deploy-rs invocation, streamed into the run log. A non-zero
+/// exit is an error; a user cancel tears the process group down and
+/// is reported as such.
+async fn run_deploy(
+    req: DeployRequest,
+    host: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+    log: &mut impl FnMut(String),
+) -> Result<RunEnd> {
     let mut handle = deploy::run(req, None);
     let mut exit: Option<i32> = None;
     let mut spawn_error: Option<String> = None;
@@ -775,42 +973,13 @@ async fn deploy_host(
         }
     }
     if user_cancelled {
-        return Ok(DeployOutcome::Cancelled);
+        return Ok(RunEnd::Cancelled);
     }
     if let Some(e) = spawn_error {
         return Err(anyhow!("deploy failed to run: {e}"));
     }
     match exit {
-        Some(0) => {
-            // Arm the drift guard: read back what activation left on
-            // the host. All-or-nothing — a partial baseline would
-            // false-hold the profile it missed next round.
-            let override_ = hc.ssh_override();
-            let askpass = askpass_disabled();
-            let mut toplevels = std::collections::BTreeMap::new();
-            for profile in &profiles {
-                match deptui_core::host::read_remote_profile_path(
-                    node, profile, &override_, &askpass,
-                )
-                .await
-                {
-                    Ok(Some(p)) => {
-                        toplevels.insert(profile.clone(), p);
-                    }
-                    _ => {
-                        toplevels.clear();
-                        break;
-                    }
-                }
-            }
-            if toplevels.is_empty() {
-                log(format!(
-                    "[{host}] note: couldn't read the deployed profile paths back — \
-                     drift guard disarmed until the next successful deploy"
-                ));
-            }
-            Ok(DeployOutcome::Deployed { toplevels })
-        }
+        Some(0) => Ok(RunEnd::Done),
         Some(code) => Err(anyhow!("deploy exited with code {code}")),
         None => Err(anyhow!("deploy ended without an exit status")),
     }
@@ -833,6 +1002,7 @@ mod tests {
             message: None,
             target: None,
             toplevels: Default::default(),
+            reboot_pending: None,
         };
         assert_eq!(summarize_outcomes(&[]), "nothing to do");
         assert_eq!(summarize_outcomes(&[hr(Outcome::Held)]), "1 held");
@@ -920,6 +1090,46 @@ mod tests {
         );
         assert_eq!(tidy_stderr(b"  \n\n"), "");
         assert_eq!(tidy_stderr(b"one\n\n  two  \n"), "one; two");
+    }
+
+    #[test]
+    fn boot_override_sends_only_the_system_profile_with_boot() {
+        use Mode::{Boot, Switch};
+        use ProfileSel::{All, Home, System};
+        // No override: one invocation, as configured.
+        assert_eq!(deploy_steps(All, Switch, false, true), [(All, Switch)]);
+        // system+home: system boots, home still switches (home-manager
+        // has no boot action and would otherwise never activate).
+        assert_eq!(
+            deploy_steps(All, Switch, true, true),
+            [(System, Boot), (Home, Switch)]
+        );
+        // A node with no home profile needs no split.
+        assert_eq!(deploy_steps(All, Switch, true, false), [(All, Boot)]);
+        assert_eq!(deploy_steps(System, Switch, true, true), [(System, Boot)]);
+        // Nothing to boot in a home-only watch.
+        assert_eq!(deploy_steps(Home, Switch, true, true), [(Home, Switch)]);
+        // A host configured for boot keeps its single invocation.
+        assert_eq!(deploy_steps(All, Boot, true, true), [(All, Boot)]);
+    }
+
+    #[test]
+    fn reboot_is_done_when_the_entry_or_the_profile_is_booted() {
+        let b = |profile: Option<&str>, booted: Option<&str>| BootState {
+            profile: profile.map(str::to_string),
+            booted: booted.map(str::to_string),
+        };
+        let entry = "/nix/store/new";
+        assert!(has_booted(&b(Some(entry), Some(entry)), entry));
+        // Deployed and rebooted by hand onto something newer.
+        assert!(has_booted(
+            &b(Some("/nix/store/newer"), Some("/nix/store/newer")),
+            entry
+        ));
+        // Still on the old generation.
+        assert!(!has_booted(&b(Some(entry), Some("/nix/store/old")), entry));
+        // Unknown is not done.
+        assert!(!has_booted(&b(Some(entry), None), entry));
     }
 
     #[test]

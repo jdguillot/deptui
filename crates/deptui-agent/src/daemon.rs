@@ -54,6 +54,16 @@ pub enum Cmd {
         revoke: bool,
         reply: oneshot::Sender<Result<String, String>>,
     },
+    /// Set (or withdraw) the one-shot boot override: the host's next
+    /// deploy installs its system profile as the next boot entry, and
+    /// deploys keep doing so until the host boots it. Like `Approve`,
+    /// it starts nothing — the next poll or kick uses it.
+    BootNext {
+        watch: Option<String>,
+        host: String,
+        revoke: bool,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
     /// Run the validation walk in the daemon's own context (clones,
     /// identity, ssh config all belong to it — not to whoever invoked
     /// the CLI over ssh). Refused while a run is in flight; polls are
@@ -441,6 +451,14 @@ impl Daemon {
             } => {
                 let _ = reply.send(self.approve(watch, host, revoke));
             }
+            Cmd::BootNext {
+                watch,
+                host,
+                revoke,
+                reply,
+            } => {
+                let _ = reply.send(self.boot_next(watch, host, revoke));
+            }
             Cmd::Validate { reply } => {
                 if self.running.is_some() {
                     let _ = reply.send(Err(
@@ -540,6 +558,8 @@ impl Daemon {
                             held_time: hs.held.as_ref().map(|s| s.time),
                             approved: hs.approved,
                             failed_cancelled: hs.failed.as_ref().and_then(|s| s.cancelled),
+                            boot_next: hs.boot_next,
+                            reboot_pending: hs.reboot_pending.clone(),
                         }
                     })
                     .collect();
@@ -673,36 +693,7 @@ impl Daemon {
         host: String,
         revoke: bool,
     ) -> Result<String, String> {
-        let watch_name = match watch {
-            Some(w) => w,
-            None => {
-                let mut owners = self
-                    .cfg
-                    .watches
-                    .iter()
-                    .filter(|w| w.hosts.contains_key(&host))
-                    .map(|w| w.name.clone());
-                let first = owners
-                    .next()
-                    .ok_or_else(|| format!("no watch configures host `{host}`"))?;
-                if owners.next().is_some() {
-                    return Err(format!(
-                        "host `{host}` appears in multiple watches — pass --watch"
-                    ));
-                }
-                first
-            }
-        };
-        if !self
-            .cfg
-            .watches
-            .iter()
-            .any(|w| w.name == watch_name && w.hosts.contains_key(&host))
-        {
-            return Err(format!(
-                "host `{host}` is not configured in watch `{watch_name}`"
-            ));
-        }
+        let watch_name = self.host_watch(watch, &host)?;
         let hs = self
             .state
             .watch_mut(&watch_name)
@@ -726,6 +717,84 @@ impl Daemon {
         };
         self.save_state();
         Ok(msg)
+    }
+
+    /// Record (or withdraw) the boot override. Withdrawing clears only
+    /// the request: a boot entry already installed stays pending until
+    /// the host boots it, because switching before then is the failure
+    /// the override exists to avoid.
+    fn boot_next(
+        &mut self,
+        watch: Option<String>,
+        host: String,
+        revoke: bool,
+    ) -> Result<String, String> {
+        let watch_name = self.host_watch(watch, &host)?;
+        let hs = self
+            .state
+            .watch_mut(&watch_name)
+            .hosts
+            .entry(host.clone())
+            .or_default();
+        let msg = if revoke {
+            if !hs.boot_next {
+                return Err(format!("`{host}` has no boot-next set"));
+            }
+            hs.boot_next = false;
+            match &hs.reboot_pending {
+                Some(_) => format!(
+                    "boot-next withdrawn — `{host}` still has a boot entry waiting for a reboot, \
+                     so its deploys use --boot until it boots"
+                ),
+                None => format!("boot-next withdrawn — `{host}` deploys in its configured mode"),
+            }
+        } else if hs.boot_next {
+            format!("`{host}` already has boot-next set")
+        } else {
+            hs.boot_next = true;
+            format!(
+                "boot-next: `{host}`'s next deploy installs its system profile as the next boot \
+                 entry; reboot the host to run it (withdraw with --revoke)"
+            )
+        };
+        self.save_state();
+        Ok(msg)
+    }
+
+    /// The watch a per-host command is about: the one named, which must
+    /// configure the host, or the only watch that does.
+    fn host_watch(&self, watch: Option<String>, host: &str) -> Result<String, String> {
+        let watch_name = match watch {
+            Some(w) => w,
+            None => {
+                let mut owners = self
+                    .cfg
+                    .watches
+                    .iter()
+                    .filter(|w| w.hosts.contains_key(host))
+                    .map(|w| w.name.clone());
+                let first = owners
+                    .next()
+                    .ok_or_else(|| format!("no watch configures host `{host}`"))?;
+                if owners.next().is_some() {
+                    return Err(format!(
+                        "host `{host}` appears in multiple watches — pass --watch"
+                    ));
+                }
+                first
+            }
+        };
+        if !self
+            .cfg
+            .watches
+            .iter()
+            .any(|w| w.name == watch_name && w.hosts.contains_key(host))
+        {
+            return Err(format!(
+                "host `{host}` is not configured in watch `{watch_name}`"
+            ));
+        }
+        Ok(watch_name)
     }
 
     async fn poll_due(&mut self) {

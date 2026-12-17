@@ -120,7 +120,9 @@ rationale record; CLAUDE.md carries the working invariants.
 - Endpoints (names bikesheddable): `GET /status`, `GET /history`,
   `GET /log/tail` (SSE), `POST /kick` (`?watch=`), `POST /pause` /
   `POST /resume` (global / `?host=` / `?watch=`), `POST /deploy` (force one
-  host).
+  host), `POST /approve` and `POST /boot-next` (`?host=`, `?watch=`,
+  `?revoke=true`; runtime state on the Unix socket only — the TCP
+  listener stays kick + status).
 - **Optional TCP listener** exposes *only* kick + status, bearer-token
   gated (`tokenFile`, secret never in config/store). Worst-case token leak
   = attacker triggers a check of a repo already trusted. Kick is a pure

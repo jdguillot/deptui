@@ -4160,6 +4160,8 @@ mod tests {
                         held_time: None,
                         approved: false,
                         failed_cancelled: None,
+                        boot_next: false,
+                        reboot_pending: None,
                     },
                     agentwire::HostStatus {
                         name: "b".into(),
@@ -4178,6 +4180,8 @@ mod tests {
                         held_time: None,
                         approved: false,
                         failed_cancelled: None,
+                        boot_next: false,
+                        reboot_pending: None,
                     },
                 ],
             }],
@@ -4430,6 +4434,8 @@ mod tests {
                     held_time: None,
                     approved: false,
                     failed_cancelled: None,
+                    boot_next: false,
+                    reboot_pending: None,
                 }],
             }],
         });
@@ -4551,6 +4557,8 @@ mod tests {
                     held_time: None,
                     approved: false,
                     failed_cancelled: None,
+                    boot_next: false,
+                    reboot_pending: None,
                 }],
             }],
         });

@@ -220,6 +220,15 @@ pub struct HostStatus {
     /// [`Self::is_cancelled`] for the fallback).
     #[serde(default)]
     pub failed_cancelled: Option<bool>,
+    /// A one-shot `boot-next` is standing: the host's next deploy
+    /// installs a boot entry instead of switching. Absent before 0.20.
+    #[serde(default)]
+    pub boot_next: bool,
+    /// The boot entry (system store path) a `--boot` deploy left and
+    /// the host has not booted yet; deploys keep using `--boot` until
+    /// it does. Absent before 0.20.
+    #[serde(default)]
+    pub reboot_pending: Option<String>,
 }
 
 impl HostStatus {
@@ -361,6 +370,21 @@ impl HostStatus {
             s.action = Some(Action::Revoke);
             out.push(s);
         }
+        if let Some(entry) = &self.reboot_pending {
+            out.push(Segment::new(
+                format!(
+                    "reboot pending into {} — deploys use --boot until then",
+                    short_store_name(entry)
+                ),
+                Tone::Warning,
+            ));
+        }
+        if self.boot_next {
+            out.push(Segment::new(
+                "boot-next — the next deploy installs a boot entry".into(),
+                Tone::Accent,
+            ));
+        }
         if out.is_empty() {
             out.push(Segment::new("never deployed".into(), Tone::Muted));
         }
@@ -383,6 +407,16 @@ impl HostStatus {
 /// Short revision as every agent view prints it.
 pub fn short_rev(rev: &str) -> &str {
     &rev[..rev.len().min(10)]
+}
+
+/// A store path as a human reads it: the name after the hash
+/// (`nixos-system-web-26.11.20261215.30b3644`).
+pub fn short_store_name(path: &str) -> &str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match base.split_once('-') {
+        Some((hash, name)) if hash.len() == 32 => name,
+        _ => base,
+    }
 }
 
 /// An agent host's headline state, in precedence order: when several
@@ -553,6 +587,8 @@ mod tests {
             held_time: None,
             approved: false,
             failed_cancelled: None,
+            boot_next: false,
+            reboot_pending: None,
         }
     }
 
@@ -656,6 +692,37 @@ mod tests {
         h.failed_message = Some("boom".into());
         h.failed_cancelled = Some(true);
         assert_eq!(h.verdict(), HostVerdict::Cancelled);
+    }
+
+    #[test]
+    fn segments_name_the_boot_override_and_the_pending_reboot() {
+        let mut h = host();
+        h.deployed_rev = rev();
+        h.deployed_time = Some(1);
+        h.boot_next = true;
+        h.reboot_pending =
+            Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-web-26.11".into());
+        let segs = h.segments(&|_| "now".into());
+        assert!(segs.iter().any(|s| s.text
+            == "reboot pending into nixos-system-web-26.11 — deploys use --boot until then"
+            && s.tone == Tone::Warning));
+        assert!(segs
+            .iter()
+            .any(|s| s.text.starts_with("boot-next") && s.tone == Tone::Accent));
+        // Context, not a new headline: the verdict is unchanged.
+        assert_eq!(h.verdict(), HostVerdict::Deployed);
+        // Older agents omit both fields.
+        let old: HostStatus = serde_json::from_str(r#"{"name":"web","paused":false}"#).unwrap();
+        assert!(!old.boot_next && old.reboot_pending.is_none());
+    }
+
+    #[test]
+    fn short_store_name_drops_the_hash_only() {
+        assert_eq!(
+            short_store_name("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-web-1"),
+            "nixos-system-web-1"
+        );
+        assert_eq!(short_store_name("not-a-store-path"), "not-a-store-path");
     }
 
     #[test]

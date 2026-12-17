@@ -116,6 +116,20 @@ enum Command {
         #[arg(long)]
         revoke: bool,
     },
+    /// Make the host's next deploy install its system profile as the
+    /// next boot entry (`--boot`) instead of switching — for a change
+    /// `switch` cannot apply to the running system, such as a kernel
+    /// driver whose loaded module the new userspace refuses. Deploys
+    /// keep using `--boot` until the host boots that entry; the home
+    /// profile still switches. No immediate deploy happens.
+    BootNext {
+        host: String,
+        #[arg(long)]
+        watch: Option<String>,
+        /// Withdraw a boot-next that has not been used yet.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Stop the deploy run currently in flight (kills the deploy's
     /// whole process group; the run's hosts stay parked at that
     /// revision until a new one, a kick after it, or a force-deploy).
@@ -299,6 +313,17 @@ async fn main() -> Result<()> {
                 params.push(("revoke", Some("true")));
             }
             simple_post(&cli, "/approve", &params).await
+        }
+        Command::BootNext {
+            ref host,
+            ref watch,
+            revoke,
+        } => {
+            let mut params = vec![("host", Some(host.as_str())), ("watch", watch.as_deref())];
+            if revoke {
+                params.push(("revoke", Some("true")));
+            }
+            simple_post(&cli, "/boot-next", &params).await
         }
         Command::Cancel => simple_post(&cli, "/cancel", &[]).await,
         Command::Pubkey { ref key } => {

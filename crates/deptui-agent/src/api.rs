@@ -217,6 +217,22 @@ async fn post_approve(
     ok_or_400(result)
 }
 
+/// Same shape as `/approve`: the host, optionally its watch, and
+/// `revoke` to withdraw.
+async fn post_boot_next(
+    State(s): State<ApiState>,
+    Query(p): Query<ApproveParams>,
+) -> Result<Json<OkReply>, ApiError> {
+    let result = ask(&s.cmd_tx, |reply| Cmd::BootNext {
+        watch: p.watch,
+        host: p.host,
+        revoke: p.revoke,
+        reply,
+    })
+    .await?;
+    ok_or_400(result)
+}
+
 /// Bearer-token check for the TCP listener.
 async fn require_token(
     State(s): State<ApiState>,
@@ -258,6 +274,7 @@ fn full_router(state: ApiState) -> Router {
         .route("/pause", post(post_pause))
         .route("/resume", post(post_resume))
         .route("/approve", post(post_approve))
+        .route("/boot-next", post(post_boot_next))
         // Cancel is a control verb: Unix socket only, never on the TCP
         // kick router.
         .route("/cancel", post(post_cancel))

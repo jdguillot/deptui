@@ -293,6 +293,13 @@ Rules the agent lives by:
   update. A manual deploy of a commit that IS in the watched history
   (`configurationRevision` ancestry) passes through; `approve` buys
   one round past the hold; `drift_guard = false` opts out.
+- **A change `switch` cannot apply goes out with `--boot`** when you
+  ask for it: `deptui-agent boot-next HOST` (CI can call it before a
+  kick when it knows a kernel driver moved). The next deploy installs
+  the system profile as the next boot entry — the home profile still
+  switches, since home-manager has no boot action — and deploys keep
+  using `--boot` until the agent sees the host booted into that entry.
+  Status shows `reboot pending into …` meanwhile.
 - **git-crypt repos work** — but only via the agent: the encryption
   lives in the git objects, so any clone of a pre-unlocked mirror
   checks out ciphertext again. Give the watch a
@@ -329,6 +336,7 @@ deptui-agent kick [--watch W]      # poll now
 deptui-agent pause|resume [--watch W | --host H]   # future polls only
 deptui-agent cancel                 # stop the run in flight (kills the deploy)
 deptui-agent approve HOST [--watch W] [--revoke]  # ok the next round for a held host
+deptui-agent boot-next HOST [--watch W] [--revoke]  # next deploy uses --boot, until the host reboots into it
 deptui-agent tail                   # live run log
 ```
 

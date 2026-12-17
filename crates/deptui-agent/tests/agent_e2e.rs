@@ -42,6 +42,9 @@ struct Env {
     /// The ssh shim answers `nixos-version --json` with this file's
     /// contents — the running generation's provenance.
     conf_rev: PathBuf,
+    /// The ssh shim answers the boot-state read (system profile, then
+    /// booted system, one per line) with this file's contents.
+    boot_state: PathBuf,
     /// Every `git-crypt` invocation appends its argv here; `unlock`
     /// also drops the real tool's `.git/git-crypt/keys/default` marker
     /// in the cwd (the clone).
@@ -86,6 +89,7 @@ fn setup_with(deploy_exit: i32, extra_host_cfg: &str) -> Env {
     let stalled_marker = shims.path().join("host-stalled");
     let remote_path = shims.path().join("remote-path");
     let conf_rev = shims.path().join("conf-rev");
+    let boot_state = shims.path().join("boot-state");
     let ssh = shims.path().join("ssh");
     fs::write(
         &ssh,
@@ -96,6 +100,7 @@ fn setup_with(deploy_exit: i32, extra_host_cfg: &str) -> Env {
              if [ -e {stalled} ]; then printf 'Connection timed out during banner exchange\\r\\nConnection to 10.0.0.2 port 22 timed out\\r\\n' >&2; exit 255; fi\n\
              case \"$*\" in\n\
              *nixos-version*) cat {conf} 2>/dev/null; exit 0;;\n\
+             *booted-system*) cat {boot} 2>/dev/null; exit 0;;\n\
              *readlink*) cat {path} 2>/dev/null; exit 0;;\n\
              esac\n\
              exit 0\n",
@@ -103,6 +108,7 @@ fn setup_with(deploy_exit: i32, extra_host_cfg: &str) -> Env {
             denied = denied_marker.display(),
             stalled = stalled_marker.display(),
             conf = conf_rev.display(),
+            boot = boot_state.display(),
             path = remote_path.display(),
         ),
     )
@@ -176,6 +182,7 @@ offline_recheck = "1s"
         stalled_marker,
         remote_path,
         conf_rev,
+        boot_state,
         git_crypt_log,
     }
 }
@@ -212,6 +219,22 @@ fn approve_in_state(env: &Env) {
     let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     v["watches"]["infra"]["hosts"]["web"]["approved"] = serde_json::Value::Bool(true);
     fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+}
+
+/// Set `boot_next` the way `deptui-agent boot-next` does, for the
+/// oneshot `check` tests (no daemon socket there).
+fn boot_next_in_state(env: &Env) {
+    let p = env.state.path().join("state.json");
+    let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    v["watches"]["infra"]["hosts"]["web"]["boot_next"] = serde_json::Value::Bool(true);
+    fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+}
+
+fn web_state(env: &Env) -> serde_json::Value {
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.state.path().join("state.json")).unwrap())
+            .unwrap();
+    state["watches"]["infra"]["hosts"]["web"].clone()
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -361,6 +384,21 @@ fn daemon_serves_status_pause_kick_over_socket() {
     assert_eq!(status["paused"], true);
     let out = agent(&env, &["resume"]);
     assert!(out.status.success());
+
+    // boot-next is runtime state on the socket: set, shown, withdrawn.
+    let out = agent(&env, &["boot-next", "web"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = agent(&env, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["watches"][0]["hosts"][0]["boot_next"], true);
+    let out = agent(&env, &["boot-next", "web", "--revoke"]);
+    assert!(out.status.success());
+    let out = agent(&env, &["boot-next", "nope"]);
+    assert!(!out.status.success(), "an unknown host is refused");
 
     // The startup poll (or our kick) deploys the initial revision.
     let out = agent(&env, &["kick"]);
@@ -1319,4 +1357,89 @@ fn idle_daemon_exits_cleanly_when_unit_points_at_new_binary() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// `boot-next` deploys with `--boot`, and deploys keep using it until
+/// the host is seen booted into the entry; then they switch again.
+#[test]
+fn boot_next_boots_until_the_host_runs_the_entry() {
+    let env = setup(0);
+    fs::write(&env.remote_path, "/nix/store/aaa-system\n").unwrap();
+    let out = agent(&env, &["check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!deploy_calls(&env)[0].contains("--boot"));
+
+    // Requested: the next deploy installs a boot entry.
+    boot_next_in_state(&env);
+    fs::write(
+        &env.boot_state,
+        "/nix/store/bbb-system\n/nix/store/aaa-system\n",
+    )
+    .unwrap();
+    commit(&env, "{ two = 1; }");
+    let out = agent(&env, &["check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        deploy_calls(&env)[1].contains("--boot"),
+        "{:?}",
+        deploy_calls(&env)
+    );
+    assert!(stdout.contains("as the next boot entry"), "{stdout}");
+    let web = web_state(&env);
+    assert_eq!(web["reboot_pending"], "/nix/store/bbb-system", "{web}");
+    assert!(web.get("boot_next").is_none(), "consumed: {web}");
+    assert_eq!(web["deployed_toplevels"]["system"], "/nix/store/bbb-system");
+
+    // Not rebooted: the next update boots too, and the drift guard
+    // compares the agent's boot entry (still bbb) rather than the old
+    // running system (aaa), so it does not hold.
+    commit(&env, "{ three = 1; }");
+    let out = agent(&env, &["check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("HELD"), "{stdout}");
+    assert!(
+        deploy_calls(&env)[2].contains("--boot"),
+        "{:?}",
+        deploy_calls(&env)
+    );
+    assert!(stdout.contains("is not running yet"), "{stdout}");
+    assert_eq!(web_state(&env)["reboot_pending"], "/nix/store/bbb-system");
+
+    // Rebooted into it: back to switch, nothing pending.
+    fs::write(
+        &env.boot_state,
+        "/nix/store/bbb-system\n/nix/store/bbb-system\n",
+    )
+    .unwrap();
+    fs::write(&env.remote_path, "/nix/store/bbb-system\n").unwrap();
+    commit(&env, "{ four = 1; }");
+    let out = agent(&env, &["check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("the pending reboot is done"), "{stdout}");
+    assert!(
+        !deploy_calls(&env)[3].contains("--boot"),
+        "{:?}",
+        deploy_calls(&env)
+    );
+    let web = web_state(&env);
+    assert!(web.get("reboot_pending").is_none(), "{web}");
 }

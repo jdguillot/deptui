@@ -588,6 +588,47 @@ pub async fn read_remote_profile_path(
     Ok(Some(first.to_string()))
 }
 
+/// A NixOS host's boot picture: what the system profile (the next
+/// boot entry) points at, and the generation the host last booted.
+/// After a `--boot` deploy the two differ until the reboot; the
+/// agent's reboot tracking reads both in one ssh round-trip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootState {
+    pub profile: Option<String>,
+    pub booted: Option<String>,
+}
+
+impl BootState {
+    /// Parse the two lines `read_remote_boot_state` prints; an empty
+    /// line is a link that doesn't exist.
+    pub fn parse(out: &str) -> Self {
+        let mut lines = out.lines().map(str::trim);
+        let mut next = || lines.next().filter(|l| !l.is_empty()).map(str::to_string);
+        let profile = next();
+        let booted = next();
+        Self { profile, booted }
+    }
+}
+
+/// [`BootState`] of the host behind `node`'s system profile.
+pub async fn read_remote_boot_state(
+    node: &Node,
+    override_: &SshOverride,
+    askpass: &AskpassEnv,
+) -> Result<BootState> {
+    let target = build_ssh_target(node, "system", override_);
+    let out = ssh_capture(
+        &target,
+        // Always two lines, so a missing link reads as an empty line
+        // rather than shifting the other into its place.
+        r#"printf '%s\n%s\n' "$(readlink -f /nix/var/nix/profiles/system)" "$(readlink -f /run/booted-system)""#,
+        override_,
+        askpass,
+    )
+    .await?;
+    Ok(BootState::parse(&out))
+}
+
 /// The git revision the running NixOS generation was built from, when
 /// the flake records one (`nixos-version --json` →
 /// `configurationRevision`). `Ok(None)`: the field is unset, null, or
@@ -2541,6 +2582,28 @@ mod tests {
         let diff = PkgDiff { changes };
         assert!(diff.is_content_only());
         assert_eq!(diff.change_count(), 0);
+    }
+
+    // ---- BootState ----
+
+    #[test]
+    fn boot_state_parses_both_links_and_missing_ones() {
+        assert_eq!(
+            BootState::parse("/nix/store/new-system\n/nix/store/old-system\n"),
+            BootState {
+                profile: Some("/nix/store/new-system".into()),
+                booted: Some("/nix/store/old-system".into()),
+            }
+        );
+        // A missing profile link must not shift booted into its slot.
+        assert_eq!(
+            BootState::parse("\n/nix/store/old-system\n"),
+            BootState {
+                profile: None,
+                booted: Some("/nix/store/old-system".into()),
+            }
+        );
+        assert_eq!(BootState::parse(""), BootState::default());
     }
 
     // ---- build_ssh_target ----
