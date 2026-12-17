@@ -32,6 +32,12 @@ release is tagged `vX.Y.Z`.
 
 ### Fixed
 
+- **A `mode = "boot"` host's home profile is activated again.** The
+  agent sent every profile with `--boot`, and deploy-rs's home-manager
+  activation has no boot action — it prints the activation script
+  instead of running it — so home changes never reached the host. The
+  system profile still goes out with `--boot`; home switches in the same
+  deploy.
 - **A `mode = "boot"` host is no longer held after its reboot.** The
   drift guard recorded the running system after a `--boot` deploy,
   which is the *old* generation, so once the host rebooted into the

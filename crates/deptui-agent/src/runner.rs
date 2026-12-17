@@ -898,25 +898,27 @@ fn has_booted(b: &BootState, entry: &str) -> bool {
 }
 
 /// The deploy-rs invocations for one host: `(profile, mode)` in order.
-/// A boot override touches only the system profile — home-manager has
-/// no boot action, so a home profile sent with `--boot` is never
-/// activated — and a host configured for `boot` already gets it.
+/// `--boot`, from the host's `mode` or a boot override, applies to the
+/// system profile only. deploy-rs's home-manager activation has no boot
+/// action: under `--boot` it prints the activation script instead of
+/// running it, so a home profile sent with the system would never be
+/// activated. Home always switches.
 fn deploy_steps(
     selected: ProfileSel,
     configured: Mode,
     boot_override: bool,
     has_home: bool,
 ) -> Vec<(ProfileSel, Mode)> {
-    if !boot_override || configured == Mode::Boot {
+    if !boot_override && configured != Mode::Boot {
         return vec![(selected, configured)];
     }
     match selected {
         ProfileSel::All if has_home => vec![
             (ProfileSel::System, Mode::Boot),
-            (ProfileSel::Home, configured),
+            (ProfileSel::Home, Mode::Switch),
         ],
         ProfileSel::All | ProfileSel::System => vec![(selected, Mode::Boot)],
-        ProfileSel::Home => vec![(selected, configured)],
+        ProfileSel::Home => vec![(selected, Mode::Switch)],
     }
 }
 
@@ -1093,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_override_sends_only_the_system_profile_with_boot() {
+    fn boot_goes_to_the_system_profile_and_home_switches() {
         use Mode::{Boot, Switch};
         use ProfileSel::{All, Home, System};
         // No override: one invocation, as configured.
@@ -1109,8 +1111,16 @@ mod tests {
         assert_eq!(deploy_steps(System, Switch, true, true), [(System, Boot)]);
         // Nothing to boot in a home-only watch.
         assert_eq!(deploy_steps(Home, Switch, true, true), [(Home, Switch)]);
-        // A host configured for boot keeps its single invocation.
-        assert_eq!(deploy_steps(All, Boot, true, true), [(All, Boot)]);
+        // `mode = "boot"` splits the same way, override or not: its home
+        // profile used to go out with --boot and was never activated.
+        for over in [false, true] {
+            assert_eq!(
+                deploy_steps(All, Boot, over, true),
+                [(System, Boot), (Home, Switch)]
+            );
+            assert_eq!(deploy_steps(All, Boot, over, false), [(All, Boot)]);
+            assert_eq!(deploy_steps(Home, Boot, over, true), [(Home, Switch)]);
+        }
     }
 
     #[test]

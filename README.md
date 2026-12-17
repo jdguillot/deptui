@@ -219,7 +219,8 @@ offline_recheck = "2m"   # re-probe cadence for offline hosts
 # skip_checks / magic_rollback / auto_rollback / remote_build = true|false
 # catch_up = false      # disable deploy-on-return for this host
 # drift_guard = false   # allow deploying over out-of-band changes
-# mode = "boot"         # default "switch"
+# mode = "boot"         # default "switch"; boot applies to the system
+#                       # profile, home always switches
 # profile = "system"    # default "all"
 
 [notify]
