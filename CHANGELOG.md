@@ -10,6 +10,8 @@ release is tagged `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.19.4] — 2026-12-17
+
 ### Added
 
 - **`deptui-agent boot-next HOST`**: the host's next deploy installs

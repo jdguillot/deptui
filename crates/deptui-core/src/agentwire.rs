@@ -221,12 +221,12 @@ pub struct HostStatus {
     #[serde(default)]
     pub failed_cancelled: Option<bool>,
     /// A one-shot `boot-next` is standing: the host's next deploy
-    /// installs a boot entry instead of switching. Absent before 0.20.
+    /// installs a boot entry instead of switching. Absent before 0.19.4.
     #[serde(default)]
     pub boot_next: bool,
     /// The boot entry (system store path) a `--boot` deploy left and
     /// the host has not booted yet; deploys keep using `--boot` until
-    /// it does. Absent before 0.20.
+    /// it does. Absent before 0.19.4.
     #[serde(default)]
     pub reboot_pending: Option<String>,
 }
